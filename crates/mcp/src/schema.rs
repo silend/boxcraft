@@ -715,7 +715,7 @@ pub(super) fn definitions(allow_write: bool, allow_capture: bool, allow_input: b
             tool(
                 "download_installer",
                 "Download a catalog installer",
-                "Download a catalog image into a write root and verify its size and SHA-256, or verify the file already there without contacting the network. Answers within about 20 seconds: state ready with the ISO's path, or state running with the bytes so far. Call it again with the same arguments to follow a running download. Images are several hundred megabytes to several gigabytes. The download stops if this session ends.",
+                "Download a catalog image into a write root and verify its size and SHA-256 (pinned images against BoxCraft's bundled digest; rolling entries such as kde-nightly by resolving the latest publisher build on demand), or verify a matching file already there. Answers within about 20 seconds: state ready with the ISO's path, or state running with the bytes so far. Call it again with the same arguments to follow a running download. Images are several hundred megabytes to several gigabytes. The download stops if this session ends.",
                 download,
                 Effect::Files,
             ),
