@@ -172,7 +172,7 @@ fn resolve_boot_usb(
     let mut warnings = Vec::new();
     let mut claimed = Vec::new();
     if let Some(usb_id) = &plan.devices.usb {
-        let single = Passthrough { usb: Some(usb_id.clone()), gpu: None, held_usb: Vec::new() };
+        let single = Passthrough { usb: Some(usb_id.clone()), ..Default::default() };
         single.validate(inventory)?;
         if let Some((_, owner)) = plan.devices.held_usb.iter().find(|(id, _)| id == usb_id) {
             return Err(format!("USB device {usb_id} is already in use by {owner}."));
@@ -196,6 +196,8 @@ fn resolve_boot_usb(
             warnings.push(
                 "Saved USB passthrough devices are offered on Linux x86-64 hosts only; started without them.".into(),
             );
+        } else if let Some(err) = &plan.devices.held_usb_error {
+            warnings.push(format!("Started without saved USB passthrough devices because {err}"));
         } else {
             let (saved_attached, saved_warnings) =
                 crate::resolve_saved_usb(&plan.config.usb_devices, inventory, &plan.devices.held_usb, &claimed);
@@ -249,14 +251,11 @@ fn lock(dir: &Path, name: &str) -> Result<File, String> {
     lock_with(dir, name, true)
 }
 
+fn lock_waiting(dir: &Path, name: &str, attempts: usize) -> Result<File, String> {
+    lock_with_attempts(dir, name, true, attempts)
+}
+
 fn lock_with(dir: &Path, name: &str, create: bool) -> Result<File, String> {
-    let mut options = File::options();
-    options.write(true).create(create).truncate(false);
-    #[cfg(unix)]
-    if create {
-        options.mode(0o600);
-    }
-    let file = options.open(checked_path(dir, name, false).map_err(text)?).map_err(text)?;
     // A periodic activity sample should not make a simultaneous power request fail.
     // Only wait for the short command channel, never the interactive console.
     // The desktop asks the guest agent every few seconds, which must not refuse a file copy.
@@ -265,6 +264,17 @@ fn lock_with(dir: &Path, name: &str, create: bool) -> Result<File, String> {
         "agent.lock" => 150,
         _ => 0,
     };
+    lock_with_attempts(dir, name, create, attempts)
+}
+
+fn lock_with_attempts(dir: &Path, name: &str, create: bool, attempts: usize) -> Result<File, String> {
+    let mut options = File::options();
+    options.write(true).create(create).truncate(false);
+    #[cfg(unix)]
+    if create {
+        options.mode(0o600);
+    }
+    let file = options.open(checked_path(dir, name, false).map_err(text)?).map_err(text)?;
     for attempt in 0..=attempts {
         match file.try_lock() {
             Ok(()) => return Ok(file),
@@ -873,7 +883,7 @@ impl Instance {
         if !self.running() {
             return Ok(Vec::new());
         }
-        let _startup = lock(&self.dir, "startup.lock")?;
+        let _startup = lock_waiting(&self.dir, "startup.lock", 25)?;
         let _lock = lock(&self.dir, "command.lock")?;
         let tracked = read_usb_state(&self.dir)?;
         if tracked.is_empty() {
@@ -909,7 +919,7 @@ impl Instance {
         let vid = u16::from_str_radix(&vendor, 16).map_err(|_| "Invalid USB vendor ID".to_owned())?;
         let pid = u16::from_str_radix(&product, 16).map_err(|_| "Invalid USB product ID".to_owned())?;
         let fallback_id = format!("usb-{vendor}-{product}-b{bus}-a{addr}");
-        let _startup = lock(&self.dir, "startup.lock")?;
+        let _startup = lock_waiting(&self.dir, "startup.lock", 25)?;
         let _lock = lock(&self.dir, "command.lock")?;
         let mut stream = self.monitor("commands").map_err(|e| self.unanswered(e))?;
         let live_ids = query_peripheral_ids(&mut stream)?;
@@ -959,13 +969,28 @@ impl Instance {
             // Roll back the QEMU attachment if tracking persistence failed, and report honestly if rollback also fails.
             return match execute(&mut stream, json!({"execute": "device_del", "arguments": {"id": attached.id}})) {
                 Ok(_) => Err(format!("Could not record attached USB device ({err}); detached it from the guest.")),
+                Err(del_err) => {
+                    let _ = suspend::set_hotplug_usb(&self.dir, true);
+                    Err(format!(
+                        "Could not record attached USB device ({err}), and rollback detach also failed ({}); the device may remain attached until the guest powers off.",
+                        channel(del_err)
+                    ))
+                }
+            };
+        }
+        if let Err(err) = suspend::set_hotplug_usb(&self.dir, true) {
+            return match execute(&mut stream, json!({"execute": "device_del", "arguments": {"id": attached.id}})) {
+                Ok(_) => {
+                    tracked.pop();
+                    let _ = write_usb_state(&self.dir, &tracked);
+                    Err(format!("Could not update suspend guard ({err}); detached USB device from the guest."))
+                }
                 Err(del_err) => Err(format!(
-                    "Could not record attached USB device ({err}), and rollback detach also failed ({}); the device may remain attached until the guest powers off.",
+                    "Could not update suspend guard ({err}), and rollback detach also failed ({}); the device may remain attached until the guest powers off.",
                     channel(del_err)
                 )),
             };
         }
-        suspend::set_hotplug_usb(&self.dir, true);
         let name = if attached.label.is_empty() { attached.device_id.as_str() } else { attached.label.as_str() };
         log::record(&self.dir, &[], &format!("USB device attached: {name} ({}).", attached.device_id));
         Ok(attached)
@@ -973,7 +998,7 @@ impl Instance {
     /// Detach a host USB device from this running QEMU disk guest via QMP `device_del`.
     pub fn detach_usb(&self, device_ref: &str) -> Result<AttachedUsb, String> {
         let needle = device_ref.trim();
-        let _startup = lock(&self.dir, "startup.lock")?;
+        let _startup = lock_waiting(&self.dir, "startup.lock", 25)?;
         let _lock = lock(&self.dir, "command.lock")?;
         let mut stream = self.monitor("commands").map_err(|e| self.unanswered(e))?;
         let live_ids = query_peripheral_ids(&mut stream)?;
@@ -994,7 +1019,7 @@ impl Instance {
         execute(&mut stream, json!({"execute": "device_del", "arguments": {"id": removed.id}})).map_err(channel)?;
         write_usb_state(&self.dir, &tracked)?;
         if tracked.is_empty() {
-            suspend::set_hotplug_usb(&self.dir, false);
+            let _ = suspend::set_hotplug_usb(&self.dir, false);
         }
         let name = if removed.label.is_empty() { removed.device_id.as_str() } else { removed.label.as_str() };
         log::record(&self.dir, &[], &format!("USB device detached: {name} ({}).", removed.device_id));
@@ -2693,6 +2718,9 @@ pub fn preflight(cfg: &Definition, guided: bool) -> Result<(), String> {
         bridged(cfg)?;
     }
     cfg.validate().map_err(text)?;
+    if !guided {
+        ac97_supported(cfg)?;
+    }
     // Guided setup's answers name the PC's SATA or IDE disk, and Windows Setup has no driver for the others.
     let bus = DiskBus::of(cfg);
     if guided
@@ -2780,6 +2808,48 @@ fn a_guest_larger_than_available_host_memory_is_refused_unless_allowed() {
 // PipeWire hosts serve the same PulseAudio socket through pipewire-pulse.
 const SOUND_PLAYBACK: [&str; 4] = ["-device", "intel-hda", "-device", "hda-output,audiodev=sound"];
 const SOUND_DUPLEX: [&str; 4] = ["-device", "intel-hda", "-device", "hda-micro,audiodev=sound"];
+
+/// AC97 is a PCI device on the QEMU PC boards; the Arm board does not offer it.
+pub fn ac97_supported(cfg: &Definition) -> Result<(), String> {
+    if cfg.wants_ac97() && cfg.architecture.resolved() == Architecture::Aarch64 {
+        return Err("AC97 needs an x86 or x86-64 QEMU disk guest. Choose Default in Settings → Sound → Sound model, or turn Sound off.".into());
+    }
+    Ok(())
+}
+
+/// AC97 has input pins, but host capture stays off (`in.voices=0`) unless `microphone` is opted in.
+fn sound_devices(cfg: &Definition, guided: bool) -> Result<&'static [&'static str], String> {
+    if !cfg.sound || guided {
+        return Ok(&[]);
+    }
+    ac97_supported(cfg)?;
+    Ok(if cfg.wants_ac97() {
+        &["-device", "AC97,audiodev=sound"]
+    } else if cfg.microphone {
+        &SOUND_DUPLEX
+    } else {
+        &SOUND_PLAYBACK
+    })
+}
+
+#[test]
+fn only_an_enabled_pc_disk_sound_choice_adds_ac97() {
+    use boxcraft_model::SoundModel;
+    let mut pc = Definition { sound: true, architecture: Architecture::X86_64, ..Default::default() };
+    assert_eq!(sound_devices(&pc, false).unwrap(), SOUND_PLAYBACK);
+    pc.microphone = true;
+    assert_eq!(sound_devices(&pc, false).unwrap(), SOUND_DUPLEX);
+    pc.sound_model = SoundModel::Ac97;
+    for arch in [Architecture::X86, Architecture::X86_64] {
+        pc.architecture = arch;
+        assert_eq!(sound_devices(&pc, false).unwrap(), ["-device", "AC97,audiodev=sound"]);
+    }
+    pc.architecture = Architecture::Aarch64;
+    assert!(sound_devices(&pc, false).unwrap_err().contains("x86 or x86-64"));
+    assert!(sound_devices(&pc, true).unwrap().is_empty());
+    pc.sound = false;
+    assert!(sound_devices(&pc, false).unwrap().is_empty());
+}
 
 /// QEMU's PulseAudio backend. Unless it is told the server, QEMU refuses to start when
 /// `$XDG_RUNTIME_DIR/pulse/pid` is missing, as it is in a Flatpak sandbox, so `PULSE_SERVER` is passed on.
@@ -2985,7 +3055,29 @@ pub mod serial;
 pub mod suspend;
 
 pub fn start(plan: Boot<'_>) -> Result<LiveSession, String> {
-    begin(plan, None, None)
+    begin(plan, None, None, false)
+}
+
+/// Start an ordinary BIOS disk guest from its existing bridge or tap once.
+pub fn start_pxe(plan: Boot<'_>) -> Result<LiveSession, String> {
+    begin(plan, None, None, true)
+}
+
+/// Validate the PXE-specific constraints before the engine takes an automatic snapshot.
+pub fn check_pxe(plan: &Boot<'_>) -> Result<(), String> {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64"))
+        || !matches!(plan.config.architecture.resolved(), Architecture::X86 | Architecture::X86_64)
+        || plan.config.firmware != boxcraft_model::Firmware::Bios
+    {
+        return Err("PXE needs an x86 BIOS QEMU disk guest on a Linux x86-64 host".into());
+    }
+    if plan.config.network != Network::Bridged || network_card(plan.config).0 != "e1000" {
+        return Err("PXE needs the e1000 network card on an existing bridge or tap with a trusted PXE server".into());
+    }
+    if plan.floppy.is_some() || plan.installer || plan.setup.is_some() {
+        return Err("Remove the floppy and start without an installer to boot from PXE".into());
+    }
+    Ok(())
 }
 
 fn disposable_notice(shares: &[Share]) -> &'static str {
@@ -3005,7 +3097,7 @@ pub fn start_disposable<'a>(
     backing_data: &'a [PathBuf],
 ) -> Result<LiveSession, String> {
     let notice = disposable_notice(plan.shares);
-    let mut session = begin(plan, None, Some((backing_image, backing_data)))?;
+    let mut session = begin(plan, None, Some((backing_image, backing_data)), false)?;
     session.notice = Some(notice);
     Ok(session)
 }
@@ -3023,13 +3115,14 @@ pub fn resume(plan: Boot<'_>) -> Result<LiveSession, String> {
         disc_prompt: saved.launch.disc_prompt,
         ..plan
     };
-    begin(plan, Some(&saved), None)
+    begin(plan, Some(&saved), None, saved.launch.pxe)
 }
 
 fn begin<'a>(
     plan: Boot<'a>,
     saved: Option<&suspend::Saved>,
     backing: Option<(&'a Path, &'a [PathBuf])>,
+    pxe: bool,
 ) -> Result<LiveSession, String> {
     let (dir, cfg) = (plan.dir, plan.config);
     let mut known = vec![plan.image];
@@ -3068,7 +3161,7 @@ fn begin<'a>(
     if saved.is_some() {
         log::record(dir, &known, "Resuming from the saved state.");
     }
-    let result = launch(plan, &known, saved, backing);
+    let result = launch(plan, &known, saved, backing, pxe);
     if let Err(error) = &result {
         log::record(dir, &known, &format!("Start failed. {error}"));
     }
@@ -3472,8 +3565,8 @@ fn cpu_placement_checks_online_cpus_and_wraps_commands_without_losing_env_or_cwd
 
 /// The saved settings a start from a QEMU disk refuses on this host, each with the member of the definition
 /// it is about and the reason. `create`, `edit` and the raw configuration refuse them with the same reason
-/// before they are saved, and every start refuses them again. Empty on Linux x86-64, where QEMU has them
-/// all. What a start finds missing on the host, such as swtpm, is not here: installing it fixes the start.
+/// before they are saved, and every start refuses them again. What a start finds missing on the host,
+/// such as swtpm, is not here: installing it fixes the start.
 pub fn unsupported(cfg: &Definition) -> Vec<(&'static str, String)> {
     let mut refused = Vec::new();
     if cfg.watchdog && cfg.architecture.resolved() == Architecture::Aarch64 {
@@ -3483,6 +3576,9 @@ pub fn unsupported(cfg: &Definition) -> Vec<(&'static str, String)> {
         && let Err(why) = crate::tpm_offered(cfg.architecture)
     {
         refused.push(("tpm", why));
+    }
+    if let Err(why) = ac97_supported(cfg) {
+        refused.push(("sound_model", why));
     }
     if cfg!(target_os = "linux") {
         return refused;
@@ -3844,13 +3940,14 @@ impl LinuxOnly {
 
 /// The QEMU invocation for a plan. Building it starts nothing and writes nothing.
 fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
-    command_with_backing_and_usb(plan, run, None, &[])
+    command_with_backing_and_usb(plan, run, None, false, &[])
 }
 
 fn command_with_backing_and_usb(
     plan: &Boot<'_>,
     run: &Instance,
     backing: Option<(&Path, &[PathBuf])>,
+    pxe: bool,
     attached_usb: &[AttachedUsb],
 ) -> Result<Command, String> {
     let cfg = plan.config;
@@ -3945,7 +4042,8 @@ fn command_with_backing_and_usb(
     }
     // A floppy or an installer retains its existing one-shot behavior. A normal x86 boot with an
     // explicit order uses indices for both devices, including on firmware that ignores legacy order.
-    let optical_first = !arm
+    let optical_first = !pxe
+        && !arm
         && !run.floppy
         && !plan.installer
         && plan.setup.is_none()
@@ -3956,6 +4054,7 @@ fn command_with_backing_and_usb(
             // A floppy in the drive boots first and falls through to disk when ejected.
             (true, _) => "order=ac",
             (false, true) => "order=c,once=d",
+            (false, false) if pxe => "order=c,once=n",
             (false, false) => "order=c",
         };
         let menu = if !plan.installer && plan.setup.is_none() && cfg.boot_menu == boxcraft_model::BootMenu::Hide {
@@ -3988,7 +4087,7 @@ fn command_with_backing_and_usb(
         system["encrypt"] = json!({"format":"luks","key-secret":"disk-key"});
     }
     let bus = DiskBus::of(cfg);
-    let (pc, first) = (!arm, !run.floppy && !(plan.optical.is_some() && plan.installer));
+    let (pc, first) = (!arm, !(pxe || run.floppy || plan.optical.is_some() && plan.installer));
     let disk_serial = cfg.checked_disk_serial().map_err(text)?;
     cmd.arg("-blockdev").arg(system.to_string()).arg("-device").arg(bus.system(pc, first, optical_first, disk_serial));
     // Q35 has six one-drive ports and the optical drives use ports 2 and 3. A legacy PC has two
@@ -4067,11 +4166,9 @@ fn command_with_backing_and_usb(
     if wants_tpm(plan) {
         cmd.args(tpm_args(arm));
     }
-    if cfg.sound && plan.setup.is_none() {
-        let devices = if cfg.microphone { SOUND_DUPLEX } else { SOUND_PLAYBACK };
-        cmd.arg("-audiodev")
-            .arg(sound_arg(std::env::var("PULSE_SERVER").ok().as_deref(), cfg.microphone))
-            .args(devices);
+    let sound = sound_devices(cfg, plan.setup.is_some())?;
+    if !sound.is_empty() {
+        cmd.arg("-audiodev").arg(sound_arg(std::env::var("PULSE_SERVER").ok().as_deref(), cfg.microphone)).args(sound);
     }
     if run.balloon {
         cmd.args(BALLOON);
@@ -4160,7 +4257,7 @@ fn command_with_backing_and_usb(
             }
         }
         if plan.devices.gpu.is_some() {
-            let gpu_only = Passthrough { usb: None, gpu: plan.devices.gpu.clone(), held_usb: Vec::new() };
+            let gpu_only = Passthrough { gpu: plan.devices.gpu.clone(), ..Default::default() };
             gpu_only.validate(&crate::devices())?;
             crate::devices::locked_memory_fits(Path::new("/"), cfg.memory_mib)?;
             add_devices(&mut cmd, &gpu_only)?;
@@ -4190,7 +4287,7 @@ pub fn check(plan: &Boot<'_>) -> Result<(), String> {
     }
     let (attached_usb, _) =
         resolve_boot_usb(plan, &crate::devices(), cfg!(all(target_os = "linux", target_arch = "x86_64")))?;
-    command_with_backing_and_usb(plan, &run, None, &attached_usb)?;
+    command_with_backing_and_usb(plan, &run, None, false, &attached_usb)?;
     let checks_forwards = match plan.config.network {
         Network::Nat | Network::HostOnly => true,
         Network::Named => plan.virtual_network.is_some_and(|n| n.mode != boxcraft_model::VirtualNetworkMode::Internal),
@@ -4263,14 +4360,30 @@ fn launch(
     known: &[&Path],
     saved: Option<&suspend::Saved>,
     backing: Option<(&Path, &[PathBuf])>,
+    pxe: bool,
 ) -> Result<LiveSession, String> {
+    if pxe {
+        check_pxe(&plan)?;
+    }
     let cfg = plan.config;
     preflight(cfg, plan.setup.is_some())?;
     if Instance::load(plan.dir, plan.id).is_ok_and(|run| run.running()) {
         return Err("This machine is already running. Reconnect to its console.".into());
     }
-    let (attached_usb, mut usb_warnings) =
-        resolve_boot_usb(&plan, &crate::devices(), cfg!(all(target_os = "linux", target_arch = "x86_64")))?;
+    let (attached_usb, mut usb_warnings) = if saved.is_some() && plan.devices.usb.is_none() {
+        // A suspended guest cannot have boot-time USB passthrough, so keep saved hardware unchanged on resume.
+        let warnings = if !cfg.usb_devices.is_empty() {
+            vec![
+                "Resumed from saved state without saved USB passthrough devices; attach them live or restart the guest to use them."
+                    .into(),
+            ]
+        } else {
+            Vec::new()
+        };
+        (Vec::new(), warnings)
+    } else {
+        resolve_boot_usb(&plan, &crate::devices(), cfg!(all(target_os = "linux", target_arch = "x86_64")))?
+    };
     let arm = cfg.architecture.resolved() == Architecture::Aarch64;
     let legacy = cfg.architecture.resolved() == Architecture::X86;
     let usb_bus = if !arm && legacy && !attached_usb.is_empty() { "usb.0" } else { "pointer.0" };
@@ -4294,8 +4407,8 @@ fn launch(
     if !cfg!(target_os = "linux") {
         unavailable_here(&plan, &run)?;
     }
-    let mut cmd = command_with_backing_and_usb(&plan, &run, backing, &attached_usb)?;
-    let record = suspend::Launch::new(&plan, &run, &cmd);
+    let mut cmd = command_with_backing_and_usb(&plan, &run, backing, pxe, &attached_usb)?;
+    let record = suspend::Launch::new(&plan, &run, &cmd, pxe);
     if let Some(saved) = saved {
         saved.fits(&record, &suspend::written(plan.image, plan.data, plan.efi))?;
         cmd.args(suspend::INCOMING);
@@ -5733,6 +5846,54 @@ fn qemu_pc_disk_boot_menu_leaves_default_order_and_installer_unchanged() {
     assert_eq!(options(BootMenu::Hide, true), "order=c,menu=on");
 }
 
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn pxe_uses_one_network_boot_without_changing_the_default_disk_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("disk.qcow2");
+    let cfg = Definition {
+        architecture: Architecture::X86_64,
+        firmware: boxcraft_model::Firmware::Bios,
+        disk_controller: DiskController::Virtio,
+        network: Network::Nat,
+        ..Default::default()
+    };
+    let plan = Boot {
+        id: MachineId::nil(),
+        config: &cfg,
+        dir: dir.path(),
+        image: &image,
+        key: None,
+        data: &[],
+        forwards: &[],
+        shares: &[],
+        efi: None,
+        devices: &Passthrough::default(),
+        optical: None,
+        installer: false,
+        disc_prompt: false,
+        floppy: None,
+        setup: None,
+        virtual_network: None,
+    };
+    // Render with a synthetic NAT adapter so this test does not need a host bridge or contact a PXE server.
+    // Validate network policy separately before reaching the renderer on a real start.
+    assert!(check_pxe(&plan).unwrap_err().contains("existing bridge or tap"));
+    let bridged = Definition { network: Network::Bridged, ..cfg.clone() };
+    check_pxe(&Boot { config: &bridged, setup: None, ..plan }).unwrap();
+    let args = |pxe| {
+        let run = unstarted(&plan);
+        let cmd = command_with_backing_and_usb(&plan, &run, None, pxe, &[]).unwrap();
+        cmd.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>()
+    };
+    let disk = args(false);
+    let network = args(true);
+    assert!(disk.windows(2).any(|w| w[0] == "-boot" && w[1].starts_with("order=c,menu=")));
+    assert!(network.windows(2).any(|w| w[0] == "-boot" && w[1].starts_with("order=c,once=n,menu=")));
+    assert!(disk.iter().any(|a| a.contains("drive=system") && a.contains("bootindex")));
+    assert!(!network.iter().any(|a| a.contains("bootindex")));
+}
+
 #[test]
 fn optical_first_uses_explicit_firmware_order_only_for_attached_pc_disk_media() {
     let dir = tempfile::tempdir().unwrap();
@@ -6142,7 +6303,7 @@ fn disposable_command_wires_read_only_backing_nodes_and_notice() {
         setup: None,
         virtual_network: None,
     };
-    let cmd = command_with_backing_and_usb(&plan, &run, Some((base_sys, &base_data)), &[]).unwrap();
+    let cmd = command_with_backing_and_usb(&plan, &run, Some((base_sys, &base_data)), false, &[]).unwrap();
     let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
     let blockdevs: Vec<&String> = args.windows(2).filter(|pair| pair[0] == "-blockdev").map(|pair| &pair[1]).collect();
     assert!(blockdevs.iter().any(|b| b.contains("\"node-name\":\"system\"")
@@ -6152,7 +6313,7 @@ fn disposable_command_wires_read_only_backing_nodes_and_notice() {
         && b.contains("\"read-only\":true")
         && b.contains("data-0.qcow2")));
 
-    let err = command_with_backing_and_usb(&plan, &run, Some((base_sys, &[])), &[]).unwrap_err();
+    let err = command_with_backing_and_usb(&plan, &run, Some((base_sys, &[])), false, &[]).unwrap_err();
     assert!(err.contains("do not match"), "{err}");
 }
 
@@ -6834,9 +6995,23 @@ fn qmp_usb_attach_list_and_detach_and_boot_args_work_on_disk_guests() {
     assert_eq!(warnings.len(), 1);
     let (_, non_linux_warnings) = resolve_boot_usb(&plan, &[], false).unwrap();
     assert!(non_linux_warnings[0].contains("Linux x86-64"));
+    // Unresolved sibling ownership skips saved USB devices safely with a warning.
+    let busy_devices = Passthrough { held_usb_error: Some("sibling busy".into()), ..Passthrough::default() };
+    let busy_plan = Boot { devices: &busy_devices, setup: None, ..plan };
+    let (busy_attached, busy_warnings) = resolve_boot_usb(&busy_plan, std::slice::from_ref(&ready_dev), true).unwrap();
+    assert!(busy_attached.is_empty());
+    assert!(busy_warnings[0].contains("sibling busy"));
+    // Explicit one-session --usb held by another guest is refused.
+    let conflict_devices = Passthrough {
+        usb: Some(ready_dev.id.clone()),
+        held_usb: vec![(ready_dev.id.clone(), "Other VM".into())],
+        ..Passthrough::default()
+    };
+    let conflict_plan = Boot { devices: &conflict_devices, setup: None, ..plan };
+    assert!(resolve_boot_usb(&conflict_plan, std::slice::from_ref(&ready_dev), true).unwrap_err().contains("Other VM"));
 
     let run = unstarted(&plan);
-    let cmd = command_with_backing_and_usb(&plan, &run, None, &attached).unwrap();
+    let cmd = command_with_backing_and_usb(&plan, &run, None, false, &attached).unwrap();
     let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
     assert!(
         args.iter().any(|a| a
@@ -6847,17 +7022,23 @@ fn qmp_usb_attach_list_and_detach_and_boot_args_work_on_disk_guests() {
     // 32-bit x86 (which uses piix3-usb-uhci for its pointer) adds qemu-xhci,id=usb when host USB devices are attached.
     let legacy_cfg = Definition { architecture: Architecture::X86, ..cfg.clone() };
     let legacy_plan = Boot { config: &legacy_cfg, ..plan };
-    let legacy_cmd = command_with_backing_and_usb(&legacy_plan, &run, None, &attached).unwrap();
+    let legacy_cmd = command_with_backing_and_usb(&legacy_plan, &run, None, false, &attached).unwrap();
     let legacy_args: Vec<String> = legacy_cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
     assert!(legacy_args.iter().any(|a| a == "qemu-xhci,id=usb"));
     assert!(legacy_args.iter().any(|a| a.contains("bus=usb.0,hostbus=1,hostaddr=4")));
 
-    // Confined guest and blocked device are refused with clear explanations.
+    // Guard errors for guided, live, GPU, confined, and blocked devices are refused clearly.
+    let guided_run = Instance { guided: true, ..run.clone() };
+    assert!(guided_run.attach_usb(&ready_dev, None).unwrap_err().contains("guided setup"));
+    let live_run = Instance { live: true, ..run.clone() };
+    assert!(live_run.attach_usb(&ready_dev, None).unwrap_err().contains("persistent disk"));
+    let gpu_dev = Device { gpu: true, ..ready_dev.clone() };
+    assert!(run.attach_usb(&gpu_dev, None).unwrap_err().contains("PCI GPU"));
     let confined_run = Instance { confined: true, ..run.clone() };
     assert!(confined_run.attach_usb(&ready_dev, None).unwrap_err().contains("filesystem confinement"));
     assert!(run.attach_usb(&blocked_dev, None).unwrap_err().contains("protected"));
 
-    // Live QMP attach -> attached_usb -> detach over a real Unix socket.
+    // Live QMP attach -> duplicate check -> attached_usb -> detach -> missing-detach over a real Unix socket.
     let qmp_path = dir.path().join("commands");
     let listener = UnixListener::bind(&qmp_path).unwrap();
     let mut waiter = Command::new(std::env::current_exe().unwrap())
@@ -6870,7 +7051,7 @@ fn qmp_usb_attach_list_and_detach_and_boot_args_work_on_disk_guests() {
     let expected_name = run.name();
     let server = std::thread::spawn(move || {
         let mut present: Vec<String> = Vec::new();
-        for _ in 0..3 {
+        for _ in 0..6 {
             let (mut stream, _) = listener.accept().unwrap();
             writeln!(stream, r#"{{"QMP":{{"version":{{"qemu":{{"micro":0,"minor":0,"major":11}}}}}}}}"#).unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -6908,9 +7089,14 @@ fn qmp_usb_attach_list_and_detach_and_boot_args_work_on_disk_guests() {
 
     let live_attached = run.attach_usb(&ready_dev, None).unwrap();
     assert_eq!(live_attached.id, "usb-1050-0407-b1-a4");
+    assert!(run.attach_usb(&ready_dev, None).unwrap_err().contains("already attached"));
     assert_eq!(run.attached_usb().unwrap(), vec![live_attached.clone()]);
-    let detached = run.detach_usb("1050:0407").unwrap();
+    let detached = run.detach_usb("1050:0407@1-1.2").unwrap();
     assert_eq!(detached.id, live_attached.id);
+    assert!(run.detach_usb("1050:0407").unwrap_err().contains("not attached"));
+    // If persisting the hot-plug suspend guard fails, attach_usb rolls back both QEMU and tracked state.
+    fs::write(dir.path().join("launch.json"), "{corrupt").unwrap();
+    assert!(run.attach_usb(&ready_dev, None).unwrap_err().contains("suspend guard"));
     assert!(run.attached_usb().unwrap().is_empty());
 
     let _ = waiter.kill();

@@ -50,6 +50,8 @@ pub struct Passthrough {
     pub gpu: Option<String>,
     /// Host USB device IDs already held by other running guests in the library: `(device_id, owner_name)`.
     pub held_usb: Vec<(String, String)>,
+    /// Set when sibling USB ownership could not be determined, so saved USB rules are skipped safely.
+    pub held_usb_error: Option<String>,
 }
 
 impl Passthrough {
@@ -1145,7 +1147,7 @@ fn guide(
 
 #[test]
 fn unknown_or_protected_devices_are_refused() {
-    let usb = Passthrough { usb: Some("3:7:aaaa:0001".into()), gpu: None, held_usb: Vec::new() };
+    let usb = Passthrough { usb: Some("3:7:aaaa:0001".into()), ..Default::default() };
     assert!(usb.validate(&[]).is_err());
     let item = Device {
         id: usb.usb.clone().unwrap(),
@@ -1432,7 +1434,7 @@ mod sysfs_tests {
         function(root.path(), GPU, "0x030000", Some("0"), Some("vfio-pci"), Some("17"));
         function(root.path(), AUDIO, "0x040300", None, Some("vfio-pci"), Some("17"));
         let mut cmd = std::process::Command::new("qemu");
-        let devices = Passthrough { usb: None, gpu: Some(GPU.into()), held_usb: Vec::new() };
+        let devices = Passthrough { gpu: Some(GPU.into()), ..Default::default() };
         crate::live::add_devices_at(root.path(), &mut cmd, &devices).unwrap();
         let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert_eq!(args, ["-device", "vfio-pci,host=0000:01:00.0", "-device", "vfio-pci,host=0000:01:00.1"]);

@@ -1283,7 +1283,7 @@ fn live_fs_policy_scopes_iso_session_dir_and_skips_3d_or_passthrough() {
         &Passthrough::default(),
     )
     .unwrap();
-    let with_usb = Passthrough { usb: Some("1:2:0001:0002".into()), gpu: None, held_usb: Vec::new() };
+    let with_usb = Passthrough { usb: Some("1:2:0001:0002".into()), ..Default::default() };
     assert!(
         live_fs_policy(OsStr::new("/usr/bin/qemu-system-x86_64"), None, &iso, &base, Firmware::Bios, &with_usb)
             .is_none()

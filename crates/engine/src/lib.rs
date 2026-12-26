@@ -121,7 +121,7 @@ use boxcraft_model::Library;
 pub use boxcraft_model::{
     Architecture, BootMenu, BootOrder, Clipboard, Clock, CpuModel, CpuPriority, Definition, DiskController,
     DisplayAdapter, Firmware, GuestReset, HostSleep, Machine, MachineId, Network, NetworkCard, Processor, SecureBoot,
-    Serial, SnapshotHardware, Sort, UsbDevice, agent_by_default, balloon_floor_mib, format_cpu_affinity,
+    Serial, SnapshotHardware, Sort, SoundModel, UsbDevice, agent_by_default, balloon_floor_mib, format_cpu_affinity,
     parse_cpu_affinity, time_label, utc_label,
 };
 pub use network::SummarizedCapture;
