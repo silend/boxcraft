@@ -7,6 +7,7 @@ use std::{
     fs,
     io::Read,
     path::{Path, PathBuf},
+    sync::mpsc::{self, RecvTimeoutError},
     time::Duration,
 };
 
@@ -14,6 +15,8 @@ use std::{
 const MAX_SUMS_BYTES: usize = 64 * 1024;
 /// Maximum timestamp length accepted in `kde-linux_<digits>.iso` filenames.
 const MAX_STAMP_LEN: usize = 16;
+/// How often release resolution polls `progress` for cancellation while a request is in flight.
+const CANCEL_POLL: Duration = Duration::from_millis(100);
 
 /// How a rolling catalog entry discovers its current installer image.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -90,15 +93,65 @@ struct ResolvedIso {
 }
 
 fn download_kde_nightly(sums_url: &str, dir: &Path, progress: &mut Progress<'_>) -> Result<PathBuf> {
-    let resolved = resolve_kde_nightly(sums_url, progress)?;
-    fs::create_dir_all(dir)?;
-    let path = dir.join(&resolved.filename);
-    if verify_path(&path, resolved.size, &resolved.sha256, progress)? {
-        return Ok(path);
+    let base = base_url(sums_url)?.to_owned();
+    let candidates = fetch_kde_candidates(sums_url, progress)?;
+    let mut last_gone = None;
+    for entry in candidates {
+        let iso_url = format!("{base}{}", entry.filename);
+        let Some(resolved) = probe_kde_candidate(&iso_url, entry, progress)? else {
+            last_gone = Some((iso_url, 404));
+            continue;
+        };
+        fs::create_dir_all(dir)?;
+        let path = dir.join(&resolved.filename);
+        if verify_path(&path, resolved.size, &resolved.sha256, progress)? {
+            return Ok(path);
+        }
+        let _claim = claim(dir, &resolved.filename)?;
+        match resume::download(&resolved.url, &path, resolved.size, &resolved.sha256, progress) {
+            Ok(()) => return Ok(path),
+            Err(err) if is_gone_error(&err.to_string()) => {
+                last_gone = Some((resolved.url, 404));
+            }
+            Err(err) => return Err(err),
+        }
     }
-    let _claim = claim(dir, &resolved.filename)?;
-    resume::download(&resolved.url, &path, resolved.size, &resolved.sha256, progress)?;
-    Ok(path)
+    if let Some((iso_url, status)) = last_gone {
+        return Err(refusal::explain(&iso_url, ureq::Error::StatusCode(status)));
+    }
+    Err("KDE's SHA256SUMS listed no available KDE Linux ISO image.".into())
+}
+
+fn is_gone_error(message: &str) -> bool {
+    message.contains("no longer has this image")
+}
+
+/// Run a short bounded network step off the caller's thread so `progress` cancellation returns within [`CANCEL_POLL`].
+fn run_cancellable<T: Send + 'static>(
+    phase: &'static str,
+    progress: &mut Progress<'_>,
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    if !progress(phase, 0, 0) {
+        return Err("Cancelled".into());
+    }
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(work());
+    });
+    loop {
+        match rx.recv_timeout(CANCEL_POLL) {
+            Ok(result) => return result,
+            Err(RecvTimeoutError::Timeout) => {
+                if !progress(phase, 0, 0) {
+                    return Err("Cancelled".into());
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err("Release check stopped unexpectedly. Try again.".into());
+            }
+        }
+    }
 }
 
 fn agent(url: &str) -> ureq::Agent {
@@ -183,45 +236,42 @@ fn parse_kde_sums(text: &str) -> Result<Vec<SumEntry>> {
     Ok(entries)
 }
 
-fn resolve_kde_nightly(sums_url: &str, progress: &mut Progress<'_>) -> Result<ResolvedIso> {
-    let base = base_url(sums_url)?;
-    if !progress("Checking latest release", 0, 0) {
-        return Err("Cancelled".into());
-    }
-    let client = agent(sums_url);
-    let user_agent = concat!("BoxCraft/", env!("CARGO_PKG_VERSION"));
-    let response = client
-        .get(sums_url)
-        .header("User-Agent", user_agent)
-        .header("Accept-Encoding", "identity")
-        .call()
-        .map_err(|err| refusal::explain(sums_url, err))?;
-    if response.status() != 200 {
-        return Err("The server did not return KDE's SHA256SUMS index.".into());
-    }
-    let mut raw = Vec::new();
-    response.into_body().into_reader().take((MAX_SUMS_BYTES + 1) as u64).read_to_end(&mut raw)?;
-    if raw.len() > MAX_SUMS_BYTES {
-        return Err("KDE's SHA256SUMS index exceeded the size limit.".into());
-    }
-    let text = String::from_utf8(raw).map_err(|_| "KDE's SHA256SUMS index was not valid UTF-8.")?;
-    let candidates = parse_kde_sums(&text)?;
-
-    let mut last_gone = None;
-    for entry in candidates {
-        if !progress("Checking latest release", 0, 0) {
-            return Err("Cancelled".into());
+fn fetch_kde_candidates(sums_url: &str, progress: &mut Progress<'_>) -> Result<Vec<SumEntry>> {
+    let url = sums_url.to_owned();
+    let text = run_cancellable("Checking latest release", progress, move || {
+        let client = agent(&url);
+        let user_agent = concat!("BoxCraft/", env!("CARGO_PKG_VERSION"));
+        let response = client
+            .get(&url)
+            .header("User-Agent", user_agent)
+            .header("Accept-Encoding", "identity")
+            .call()
+            .map_err(|err| refusal::explain(&url, err))?;
+        if response.status() != 200 {
+            return Err("The server did not return KDE's SHA256SUMS index.".into());
         }
-        let iso_url = format!("{base}{}", entry.filename);
-        let head =
-            match client.head(&iso_url).header("User-Agent", user_agent).header("Accept-Encoding", "identity").call() {
-                Ok(response) => response,
-                Err(ureq::Error::StatusCode(status @ (404 | 410))) => {
-                    last_gone = Some((iso_url, status));
-                    continue;
-                }
-                Err(err) => return Err(refusal::explain(&iso_url, err)),
-            };
+        let mut raw = Vec::new();
+        response.into_body().into_reader().take((MAX_SUMS_BYTES + 1) as u64).read_to_end(&mut raw)?;
+        if raw.len() > MAX_SUMS_BYTES {
+            return Err("KDE's SHA256SUMS index exceeded the size limit.".into());
+        }
+        String::from_utf8(raw).map_err(|_| "KDE's SHA256SUMS index was not valid UTF-8.".into())
+    })?;
+    parse_kde_sums(&text)
+}
+
+fn probe_kde_candidate(iso_url: &str, entry: SumEntry, progress: &mut Progress<'_>) -> Result<Option<ResolvedIso>> {
+    let url = iso_url.to_owned();
+    let expected_sha = entry.sha256.clone();
+    let maybe_size = run_cancellable("Checking latest release", progress, move || {
+        let client = agent(&url);
+        let user_agent = concat!("BoxCraft/", env!("CARGO_PKG_VERSION"));
+        let head = match client.head(&url).header("User-Agent", user_agent).header("Accept-Encoding", "identity").call()
+        {
+            Ok(response) => response,
+            Err(ureq::Error::StatusCode(404 | 410)) => return Ok(None),
+            Err(err) => return Err(refusal::explain(&url, err)),
+        };
         if head.status() != 200 {
             return Err("The server did not return KDE Linux image metadata.".into());
         }
@@ -237,13 +287,32 @@ fn resolve_kde_nightly(sums_url: &str, progress: &mut Progress<'_>) -> Result<Re
         }
         if let Some(meta_sha) = headers.get("x-amz-meta-x-kde-sha256") {
             let meta_sha = meta_sha.to_str().map_err(|_| "KDE's image checksum header was invalid.")?.trim();
-            if !meta_sha.eq_ignore_ascii_case(&entry.sha256) {
+            if !meta_sha.eq_ignore_ascii_case(&expected_sha) {
                 return Err("KDE's image metadata disagreed with its SHA256SUMS checksum.".into());
             }
         }
-        return Ok(ResolvedIso { filename: entry.filename, url: iso_url, size, sha256: entry.sha256 });
-    }
+        Ok(Some(size))
+    })?;
+    Ok(maybe_size.map(|size| ResolvedIso {
+        filename: entry.filename,
+        url: iso_url.to_owned(),
+        size,
+        sha256: entry.sha256,
+    }))
+}
 
+#[cfg(test)]
+fn resolve_kde_nightly(sums_url: &str, progress: &mut Progress<'_>) -> Result<ResolvedIso> {
+    let base = base_url(sums_url)?;
+    let candidates = fetch_kde_candidates(sums_url, progress)?;
+    let mut last_gone = None;
+    for entry in candidates {
+        let iso_url = format!("{base}{}", entry.filename);
+        match probe_kde_candidate(&iso_url, entry, progress)? {
+            Some(resolved) => return Ok(resolved),
+            None => last_gone = Some((iso_url, 404)),
+        }
+    }
     if let Some((iso_url, status)) = last_gone {
         return Err(refusal::explain(&iso_url, ureq::Error::StatusCode(status)));
     }
@@ -452,5 +521,74 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert_eq!(cancelled, "Cancelled");
+    }
+
+    #[test]
+    fn kde_nightly_falls_back_when_get_returns_404_after_head_and_cancels_stalled_index() {
+        let fallback_body = b"previous available kde build after get 404".to_vec();
+        let fallback_sha = hex(&Sha256::digest(&fallback_body));
+        let raced_sha = hex(&Sha256::digest(b"disappeared between head and get"));
+        let sums = format!(
+            "{raced_sha}  kde-linux_202612260254.iso\n\
+             {fallback_sha}  kde-linux_202612250254.iso\n"
+        );
+        let fallback_sha_server = fallback_sha.clone();
+        let raced_sha_server = raced_sha.clone();
+        let base = serve_routes(move |method, path, stream| match (method, path) {
+            ("GET", "/testing/SHA256SUMS") => {
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sums}", sums.len())
+                    .unwrap();
+            }
+            ("HEAD", "/testing/kde-linux_202612260254.iso") => {
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: 32\r\nx-amz-meta-x-kde-sha256: {raced_sha_server}\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+            }
+            ("HEAD", "/testing/kde-linux_202612250254.iso") => {
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nx-amz-meta-x-kde-sha256: {fallback_sha_server}\r\nConnection: close\r\n\r\n",
+                    fallback_body.len()
+                )
+                .unwrap();
+            }
+            ("GET", "/testing/kde-linux_202612250254.iso") => {
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    fallback_body.len()
+                )
+                .unwrap();
+                stream.write_all(&fallback_body).unwrap();
+            }
+            _ => {
+                write!(stream, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let saved =
+            download_kde_nightly(&format!("{base}/testing/SHA256SUMS"), dir.path(), &mut |_, _, _| true).unwrap();
+        assert_eq!(saved, dir.path().join("kde-linux_202612250254.iso"));
+
+        // A stalled SHA256SUMS response stops promptly when progress cancels.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stalled_url = format!("http://{}/testing/SHA256SUMS", listener.local_addr().unwrap());
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let _stream = listener.accept().ok();
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+        });
+        let mut polls = 0usize;
+        let err = fetch_kde_candidates(&stalled_url, &mut |_, _, _| {
+            polls += 1;
+            polls < 2
+        })
+        .unwrap_err()
+        .to_string();
+        assert_eq!(err, "Cancelled");
+        let _ = done_tx.send(());
+        let _ = server.join();
     }
 }
