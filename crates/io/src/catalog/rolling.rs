@@ -574,21 +574,28 @@ mod tests {
 
         // A stalled SHA256SUMS response stops promptly when progress cancels.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let stalled_url = format!("http://{}/testing/SHA256SUMS", listener.local_addr().unwrap());
+        let addr = listener.local_addr().unwrap();
+        let stalled_url = format!("http://{addr}/testing/SHA256SUMS");
+        let connected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server_connected = Arc::clone(&connected);
         let (done_tx, done_rx) = mpsc::channel::<()>();
         let server = std::thread::spawn(move || {
             let _stream = listener.accept().ok();
+            server_connected.store(true, Ordering::Release);
             let _ = done_rx.recv_timeout(Duration::from_secs(5));
         });
         let mut polls = 0usize;
         let err = fetch_kde_candidates(&stalled_url, &mut |_, _, _| {
             polls += 1;
-            polls < 2
+            !connected.load(Ordering::Acquire) && polls < 50
         })
         .unwrap_err()
         .to_string();
-        assert_eq!(err, "Cancelled");
         let _ = done_tx.send(());
+        if !connected.load(Ordering::Acquire) {
+            let _ = std::net::TcpStream::connect(addr);
+        }
         let _ = server.join();
+        assert_eq!(err, "Cancelled");
     }
 }
