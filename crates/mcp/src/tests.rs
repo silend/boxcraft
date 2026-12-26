@@ -663,6 +663,23 @@ fn a_write_session_edits_and_removes_what_it_made_and_the_engine_refuses_the_res
     assert_eq!(count(&mut server), 0);
 }
 
+// Windows on Arm has no network until it gets the driver disc, which the CLI's `guest-tools` explains.
+#[cfg(not(windows))]
+#[test]
+fn guest_tools_name_the_driver_disc_a_windows_guest_on_arm_needs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::new(INFO, library(&dir, true, false));
+    let mut tools = |guest: &str, architecture: &str| {
+        let machine = json!({"name":guest, "guest":guest, "architecture":architecture, "firmware":"uefi"});
+        let id = data(&call(&mut server, "create_machine", machine))["id"].clone();
+        data(&call(&mut server, "guest_tools", json!({"id":id})))
+    };
+    let arm = tools("Windows 11", "aarch64");
+    assert!(arm["network_driver"]["host_commands"].as_str().unwrap().contains("boxcraft-cli download"), "{arm}");
+    let pc = tools("Debian", "x86_64");
+    assert!(pc.as_object().unwrap().contains_key("network_driver") && pc["network_driver"].is_null(), "{pc}");
+}
+
 #[test]
 fn a_read_only_session_reads_the_log_and_settings_and_changes_nothing() {
     let dir = tempfile::tempdir().unwrap();
@@ -929,6 +946,28 @@ fn media_disks_and_bundles_stay_inside_the_roots_and_deletion_needs_confirm() {
     assert_eq!(call(&mut server, "support_bundle", json!({"file":path("out/bundle.zip")}))["result"]["isError"], true);
     assert_eq!(dir.path().join("outside").read_dir().unwrap().count(), 1);
     assert!(!dir.path().join("in/bundle.zip").exists() && !dir.path().join("in/copy.vmdk").exists());
+}
+
+#[test]
+fn a_client_that_stops_reading_ends_its_downloads_too() {
+    struct Gone;
+    impl std::io::Write for Gone {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let tools = library(&dir, true, false);
+    let downloads = tools.cleanup.downloads.clone();
+    let ping = format!("{}\n", request("ping", json!({})));
+    assert!(tools.run(ping.as_bytes(), Gone).is_err());
+    // An empty file of the right length is checked before anything is fetched, so this never uses the network.
+    let image = boxcraft_engine::catalog::IMAGES.iter().min_by_key(|image| image.iso_size).unwrap();
+    std::fs::File::create(dir.path().join(image.filename)).unwrap().set_len(image.iso_size).unwrap();
+    assert_eq!(downloads.follow(image.id, dir.path()).unwrap_err(), "Cancelled");
 }
 
 #[cfg(unix)]

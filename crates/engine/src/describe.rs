@@ -195,8 +195,19 @@ fn qemu_reads(machine: &Machine, linux: bool, key: &str) -> Here {
                 _ => Here::Used,
             };
         }
-        "config.processor.mitigations" if c.architecture.resolved() == Architecture::Aarch64 || crate::emulates(c) => {
-            return Here::Unused;
+        "config.processor.mitigations" => {
+            if c.architecture.resolved() == Architecture::Aarch64 || crate::emulates(c) {
+                return Here::Unused;
+            }
+            if c.processor.mitigations {
+                let report = crate::cpu_models();
+                if !report.supported || !report.mitigations_probed {
+                    return Here::Refused;
+                }
+            }
+            if linux {
+                return Here::Used;
+            }
         }
         "config.processor.model" if c.architecture.resolved() != Architecture::Aarch64 => {
             let emulated = crate::emulates(c);
@@ -270,6 +281,7 @@ fn reads(machine: &Machine, runner: Runner, key: &str, linux_only: bool) -> Here
         "config.guest_reset"
             | "config.boot_menu"
             | "config.boot_order"
+            | "config.disk_serial"
             | "config.machine_type"
             | "config.processor.mitigations"
     ) && runner == Runner::Native
@@ -464,6 +476,14 @@ pub fn describe_for(machine: &Machine, runner: Runner) -> Vec<Setting> {
             c.guest_reset.label().into(),
             "Whether a QEMU disk guest restarts or powers off when it resets. Installer restarts are unchanged.",
             General,
+            false,
+        ),
+        row(
+            "config.disk_serial",
+            "System disk serial",
+            if c.disk_serial.is_empty() { "Controller default".into() } else { c.disk_serial.clone() },
+            "The serial a QEMU guest sees for its system disk. Only used on a disk boot. Set it with --disk-serial; the default leaves the controller's serial unchanged.",
+            Devices,
             false,
         ),
         row(

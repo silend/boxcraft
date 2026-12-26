@@ -1074,7 +1074,7 @@ pub(crate) fn processor_args(config: &Definition, extension: Option<&str>) -> Re
         matches!(config.processor.model, boxcraft_model::CpuModel::HostModel | boxcraft_model::CpuModel::Named(_))
             || config.processor.mitigations;
     let report = if needs_probe { Some(crate::cpu::probe()) } else { None };
-    processor_args_with_report(config, extension, report)
+    processor_args_with_report(config, extension, report.as_ref())
 }
 
 #[cfg(all(qemu_host, not(target_os = "macos")))]

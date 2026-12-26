@@ -4,7 +4,8 @@
 use boxcraft_model::{Architecture, CpuModel, Definition};
 use serde::Serialize;
 use serde_json::{Map, Value};
-use std::sync::OnceLock;
+use std::borrow::Borrow;
+use std::sync::Mutex;
 
 /// Curated x86 CPU security flaw mitigation flags checked against QEMU's full `host` expansion.
 /// Only flags reported `true` on this host are added when `processor.mitigations` is enabled.
@@ -70,10 +71,22 @@ pub struct HostCpuReport {
     pub note: Option<String>,
 }
 
-/// Cached per-process CPU model probe.
-pub fn probe() -> &'static HostCpuReport {
-    static REPORT: OnceLock<HostCpuReport> = OnceLock::new();
-    REPORT.get_or_init(probe_uncached)
+/// Cached per-process CPU model probe. Successful probes are cached; failed or timed-out probes
+/// can be retried on a later call.
+pub fn probe() -> HostCpuReport {
+    static CACHE: Mutex<Option<HostCpuReport>> = Mutex::new(None);
+    if let Ok(guard) = CACHE.lock()
+        && let Some(report) = guard.as_ref()
+    {
+        return report.clone();
+    }
+    let report = probe_uncached();
+    if report.supported
+        && let Ok(mut guard) = CACHE.lock()
+    {
+        *guard = Some(report.clone());
+    }
+    report
 }
 
 #[cfg(not(qemu_host))]
@@ -266,11 +279,11 @@ pub fn check_cpu_model(cfg: &Definition, emulated_x86_64: bool, require_probe: b
 
 /// Pure testable variant of [`check_cpu_model`] that takes a lazy report provider so callers never
 /// spawn QEMU when `Host` / `Baseline` without mitigations is selected.
-pub fn check_cpu_model_with_report<'a>(
+pub fn check_cpu_model_with_report<R: Borrow<HostCpuReport>>(
     cfg: &Definition,
     emulated_x86_64: bool,
     require_probe: bool,
-    get_report: impl FnOnce() -> &'a HostCpuReport,
+    get_report: impl FnOnce() -> R,
 ) -> Result<(), String> {
     if cfg.architecture.resolved() == Architecture::Aarch64 {
         return Ok(());
@@ -287,6 +300,7 @@ pub fn check_cpu_model_with_report<'a>(
         );
     }
     let report = get_report();
+    let report = report.borrow();
     if !report.supported && !require_probe {
         return Ok(());
     }
@@ -481,9 +495,17 @@ fn probe_qemu_with_timeout(
         });
     });
 
+    let deadline = std::time::Instant::now() + timeout;
     match rx.recv_timeout(timeout) {
         Ok(report) => {
-            let _ = child.wait();
+            while child.try_wait().ok().flatten().is_none() {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
             report
         }
         Err(_) => {

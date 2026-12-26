@@ -615,6 +615,7 @@ impl Editor {
         self.network_card = config.network_card;
         self.disk_controller = config.disk_controller;
         self.machine_type = config.machine_type;
+        self.suggested.disk_serial.clone_from(&config.disk_serial);
         self.guest_agent = config.guest_agent;
         self.rng = config.rng;
         if self.problem.refused.as_ref().is_some_and(|r| {
@@ -774,6 +775,13 @@ impl Editor {
                     .trim()
                     .parse()
                     .map_err(|_| Refused::at(Field::Sockets, "Enter a whole socket count"))?,
+                model: match &self.processor.model {
+                    CpuModel::Named(name) => {
+                        let trimmed = name.trim();
+                        trimmed.parse::<CpuModel>().unwrap_or_else(|_| CpuModel::Named(trimmed.to_owned()))
+                    }
+                    other => other.clone(),
+                },
                 ..self.processor.clone()
             },
             cpu_priority: self.cpu_priority,
@@ -803,7 +811,12 @@ impl Editor {
             boot_order: self.boot_order,
             network_card: self.network_card,
             disk_controller: self.disk_controller,
-            machine_type: self.machine_type,
+            machine_type: if self.architecture.resolved() == Architecture::X86_64 {
+                self.machine_type
+            } else {
+                MachineType::Auto
+            },
+            disk_serial: self.suggested.disk_serial.clone(),
             // A choice that matches the label's default is not saved, so it follows a later change of label.
             guest_agent: self.guest_agent.filter(|&on| on != agent_by_default(self.guest.trim())),
             rng: self.rng,
@@ -2081,7 +2094,7 @@ impl Editor {
             let wake = ctx.clone();
             self.cpu_probe = Some(rx);
             std::thread::spawn(move || {
-                let _ = tx.send(boxcraft_engine::cpu_models().clone());
+                let _ = tx.send(boxcraft_engine::cpu_models());
                 wake.request_repaint();
             });
         }
@@ -2134,7 +2147,7 @@ impl Editor {
                     report
                         .models
                         .iter()
-                        .filter(|m| m.runnable)
+                        .filter(|m| m.runnable && matches!(m.name.parse::<CpuModel>(), Ok(CpuModel::Named(_))))
                         .map(|m| Entry::new(m.name.clone(), m.name.clone()))
                         .collect()
                 })
@@ -3379,6 +3392,7 @@ mod tests {
             watchdog: false,
             network_card: NetworkCard::Pcnet,
             disk_controller: DiskController::Nvme,
+            disk_serial: "LAB-A.42".into(),
             guest_agent: Some(false),
             rng: false,
             notes: "Keep local notes".into(),
@@ -3884,8 +3898,14 @@ mod tests {
         fixture.settle();
         assert!(fixture.texts().iter().any(|run| run.text.contains("missing host features 3dnow")));
 
-        // Switching architecture away from x86-64 resets an incompatible Q35 machine type to Auto.
+        // Typing a preset name into Named canonicalizes to the preset enum variant on save.
+        editor.borrow_mut().named_cpu_model = "host".into();
+        editor.borrow_mut().processor.model = CpuModel::Named("host".into());
+        assert_eq!(editor.borrow().definition().unwrap().processor.model, CpuModel::Host);
+
+        // Switching architecture away from x86-64 normalizes machine_type even before Hardware redraws.
         editor.borrow_mut().architecture = Architecture::Aarch64;
+        assert_eq!(editor.borrow().definition().unwrap().machine_type, MachineType::Auto);
         fixture.settle();
         assert_eq!(editor.borrow().machine_type, MachineType::Auto);
 
