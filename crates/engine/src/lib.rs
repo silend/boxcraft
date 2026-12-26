@@ -102,12 +102,12 @@ pub use boxcraft_host::gpu_partition;
 pub use boxcraft_host::{
     Activity, AttachedUsb, Console, Control, Device, DirectoryTransfer, DirtyRect, DisplayMetrics, Frame, FramePatch,
     GpuReadiness, GuestAgentCapabilities, GuestAgentStatus, GuestExec, GuestInfo, GuestKey, Host, LiveSession,
-    NO_GUEST_AGENT, NOT_CHECKED_ON_HARDWARE, Notice, Passthrough, Paste, Readiness3d, RenderNode, SetupStep, Status,
-    SurfaceUpdate, boot_desktop, boot_emulated, boot_with_devices, check_vm_creation, clipboard_text_limit,
-    clipboard_text_too_large, compatibility, devices, emulates, find_qemu, gpu_readiness, hypervisor_qemu,
-    live_compatibility, match_host_usb, nested_virtualization, open_hypervisor_setup, parse_usb_device_id,
-    readiness_3d, renderer, resolve_saved_usb, secure_boot_available, secure_boot_microsoft, swtpm, tpm_available,
-    tpm_for, tpm_offered, typed_keys,
+    NO_GUEST_AGENT, NOT_CHECKED_ON_HARDWARE, Notice, Passthrough, Paste, PciFunction, Readiness3d, RenderNode,
+    SetupStep, Status, SurfaceUpdate, boot_desktop, boot_emulated, boot_with_devices, check_vm_creation,
+    clipboard_text_limit, clipboard_text_too_large, compatibility, devices, emulates, find_qemu, gpu_readiness,
+    hypervisor_qemu, live_compatibility, match_host_usb, match_host_usb_excluding, nested_virtualization,
+    open_hypervisor_setup, parse_usb_device_id, pci_devices, readiness_3d, renderer, resolve_saved_usb,
+    secure_boot_available, secure_boot_microsoft, swtpm, tpm_available, tpm_for, tpm_offered, typed_keys,
 };
 pub use boxcraft_host::{CAPTURE_LIMIT, TrafficCapture};
 pub use boxcraft_host::{Memory as HostMemory, cpu_count as host_cpu_count, memory as host_memory};

@@ -873,6 +873,7 @@ impl Instance {
         if !self.running() {
             return Ok(Vec::new());
         }
+        let _startup = lock(&self.dir, "startup.lock")?;
         let _lock = lock(&self.dir, "command.lock")?;
         let tracked = read_usb_state(&self.dir)?;
         if tracked.is_empty() {
@@ -908,6 +909,7 @@ impl Instance {
         let vid = u16::from_str_radix(&vendor, 16).map_err(|_| "Invalid USB vendor ID".to_owned())?;
         let pid = u16::from_str_radix(&product, 16).map_err(|_| "Invalid USB product ID".to_owned())?;
         let fallback_id = format!("usb-{vendor}-{product}-b{bus}-a{addr}");
+        let _startup = lock(&self.dir, "startup.lock")?;
         let _lock = lock(&self.dir, "command.lock")?;
         let mut stream = self.monitor("commands").map_err(|e| self.unanswered(e))?;
         let live_ids = query_peripheral_ids(&mut stream)?;
@@ -963,7 +965,7 @@ impl Instance {
                 )),
             };
         }
-        suspend::block(&self.dir, suspend::DEVICES_BLOCKER);
+        suspend::set_hotplug_usb(&self.dir, true);
         let name = if attached.label.is_empty() { attached.device_id.as_str() } else { attached.label.as_str() };
         log::record(&self.dir, &[], &format!("USB device attached: {name} ({}).", attached.device_id));
         Ok(attached)
@@ -971,6 +973,7 @@ impl Instance {
     /// Detach a host USB device from this running QEMU disk guest via QMP `device_del`.
     pub fn detach_usb(&self, device_ref: &str) -> Result<AttachedUsb, String> {
         let needle = device_ref.trim();
+        let _startup = lock(&self.dir, "startup.lock")?;
         let _lock = lock(&self.dir, "command.lock")?;
         let mut stream = self.monitor("commands").map_err(|e| self.unanswered(e))?;
         let live_ids = query_peripheral_ids(&mut stream)?;
@@ -991,7 +994,7 @@ impl Instance {
         execute(&mut stream, json!({"execute": "device_del", "arguments": {"id": removed.id}})).map_err(channel)?;
         write_usb_state(&self.dir, &tracked)?;
         if tracked.is_empty() {
-            suspend::unblock_hotplug_usb(&self.dir);
+            suspend::set_hotplug_usb(&self.dir, false);
         }
         let name = if removed.label.is_empty() { removed.device_id.as_str() } else { removed.label.as_str() };
         log::record(&self.dir, &[], &format!("USB device detached: {name} ({}).", removed.device_id));
@@ -3012,7 +3015,9 @@ pub fn start_disposable<'a>(
 /// Until the state is loaded and deleted the guest does not run, so a failure leaves both as they were.
 pub fn resume(plan: Boot<'_>) -> Result<LiveSession, String> {
     let saved = suspend::Saved::load(plan.dir)?;
+    let config = saved.launch.agent_kept(plan.config);
     let plan = Boot {
+        config: &config,
         optical: saved.launch.optical.as_deref(),
         installer: saved.launch.installer,
         disc_prompt: saved.launch.disc_prompt,
@@ -3614,17 +3619,19 @@ impl DiskBus {
     /// a VirtIO or NVMe disk has a fixed PCI slot, and when it is to boot first it is named to the firmware,
     /// so that OVMF tries it before the network once a change of controller has put its entry last. A start
     /// that boots a floppy or an installer first leaves the order to `-boot`, as a SATA disk does.
-    fn system(self, pc: bool, first: bool, explicit_order: bool) -> String {
+    fn system(self, pc: bool, first: bool, explicit_order: bool, serial: Option<&str>) -> String {
         let index = if first || explicit_order { ",bootindex=1" } else { "" };
         let addr = slot::SYSTEM_DISK;
+        let nvme_serial = serial.unwrap_or("boxcraft-system");
+        let other_serial = serial.map_or_else(String::new, |value| format!(",serial={value}"));
         match (self, pc) {
-            (Self::Nvme, false) => "nvme,drive=system,serial=boxcraft-system,bootindex=1".into(),
-            (Self::VirtioBlock, false) => "virtio-blk-pci,drive=system,bootindex=1".into(),
-            (Self::Nvme, true) => format!("nvme,drive=system,serial=boxcraft-system,addr={addr:#04x}{index}"),
-            (Self::VirtioBlock, true) => format!("{VIRTIO_BLOCK},drive=system,addr={addr:#04x}{index}"),
+            (Self::Nvme, false) => format!("nvme,drive=system,serial={nvme_serial},bootindex=1"),
+            (Self::VirtioBlock, false) => format!("virtio-blk-pci,drive=system,bootindex=1{other_serial}"),
+            (Self::Nvme, true) => format!("nvme,drive=system,serial={nvme_serial},addr={addr:#04x}{index}"),
+            (Self::VirtioBlock, true) => format!("{VIRTIO_BLOCK},drive=system,addr={addr:#04x}{index}{other_serial}"),
             (Self::Sata | Self::Ide, _) => {
                 let index = if explicit_order { index } else { "" };
-                format!("ide-hd,bus=ide.0,unit=0,drive=system{index}")
+                format!("ide-hd,bus=ide.0,unit=0,drive=system{other_serial}{index}")
             }
         }
     }
@@ -3982,7 +3989,8 @@ fn command_with_backing_and_usb(
     }
     let bus = DiskBus::of(cfg);
     let (pc, first) = (!arm, !run.floppy && !(plan.optical.is_some() && plan.installer));
-    cmd.arg("-blockdev").arg(system.to_string()).arg("-device").arg(bus.system(pc, first, optical_first));
+    let disk_serial = cfg.checked_disk_serial().map_err(text)?;
+    cmd.arg("-blockdev").arg(system.to_string()).arg("-device").arg(bus.system(pc, first, optical_first, disk_serial));
     // Q35 has six one-drive ports and the optical drives use ports 2 and 3. A legacy PC has two
     // two-drive channels, and the optical drives fill the second.
     let slots: &[(u8, u8)] = if ide { &[(0, 1)] } else { &[(1, 0), (4, 0), (5, 0)] };
@@ -5675,6 +5683,19 @@ fn a_disc_installer_boots_its_own_loader_and_may_restart() {
     assert!(!has(&windows, "boxcraft.install") && !has(&disc, "optical4"));
     // Without a boot index of its own the order stays: the installer once, then the disk.
     assert!(has(&windows, "order=c,once=d"));
+}
+
+#[test]
+fn a_saved_system_disk_serial_changes_only_the_guest_visible_identifier() {
+    for bus in [DiskBus::Nvme, DiskBus::VirtioBlock, DiskBus::Sata, DiskBus::Ide] {
+        let default = bus.system(true, true, false, None);
+        let labelled = bus.system(true, true, false, Some("LAB-A.42"));
+        assert_eq!(labelled.matches("serial=").count(), 1, "{labelled}");
+        assert!(labelled.split(',').any(|part| part == "serial=LAB-A.42"), "{labelled}");
+        let other =
+            |args: &str| args.split(',').filter(|part| !part.starts_with("serial=")).collect::<Vec<_>>().join(",");
+        assert_eq!(other(&labelled), other(&default));
+    }
 }
 
 #[test]

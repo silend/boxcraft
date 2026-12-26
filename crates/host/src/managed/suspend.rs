@@ -3,7 +3,7 @@
 //! before the guest runs again, so a saved state is never loaded twice. Nothing is written into the
 //! disk image, so this works with either firmware and leaves the snapshot list alone.
 use super::{Boot, Instance, Monitor, checked_path, execute, lock, log, regular, request, text, wants_tpm};
-use boxcraft_model::MachineId;
+use boxcraft_model::{Definition, MachineId};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
@@ -46,6 +46,9 @@ pub(super) struct Launch {
     /// True when the guest booted with passthrough PCI/USB devices in its launch command.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     boot_devices: bool,
+    /// True while one or more hot-plugged host USB devices are currently attached.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    hotplug_usb: bool,
 }
 
 /// Size and modification time of a file the guest writes.
@@ -130,14 +133,11 @@ pub fn block(dir: &Path, reason: &str) {
     }
 }
 
-/// Restore suspend eligibility when the last hot-plugged USB device is detached from a guest that
-/// booted without passthrough devices and has no other suspend blocker (encryption, TPM, media change).
-pub fn unblock_hotplug_usb(dir: &Path) {
-    if let Ok(Some(mut launch)) = read::<Launch>(dir, LAUNCH)
-        && !launch.boot_devices
-        && launch.blocker.as_deref() == Some(DEVICES_BLOCKER)
-    {
-        launch.blocker = None;
+/// Track whether hot-plugged host USB devices are currently attached, independently of boot-time
+/// passthrough or persistent media-change blockers (such as floppy swaps).
+pub fn set_hotplug_usb(dir: &Path, attached: bool) {
+    if let Ok(Some(mut launch)) = read::<Launch>(dir, LAUNCH) {
+        launch.hotplug_usb = attached;
         let _ = write(dir, LAUNCH, &launch);
     }
 }
@@ -166,7 +166,15 @@ impl Launch {
             disc_prompt: plan.disc_prompt,
             blocker,
             boot_devices,
+            hotplug_usb: false,
         }
+    }
+
+    /// The definition with the guest agent channel this start had, when it is left to the guest's label. Another
+    /// BoxCraft version may read the label differently, and the saved memory needs the same hardware.
+    pub(super) fn agent_kept(&self, config: &Definition) -> Definition {
+        let had = self.args.iter().any(|arg| super::AGENT.last().is_some_and(|port| arg == port));
+        Definition { guest_agent: config.guest_agent.or(Some(had)), ..config.clone() }
     }
 
     /// Best effort: a session without this record still runs, and says so when asked to suspend.
@@ -314,6 +322,11 @@ impl Instance {
         if let Some(why) = &launch.blocker {
             return Err(format!("This guest cannot be suspended to disk because {why}. Shut it down instead."));
         }
+        if launch.hotplug_usb {
+            return Err(format!(
+                "This guest cannot be suspended to disk because {DEVICES_BLOCKER}. Shut it down instead."
+            ));
+        }
         let _lock = lock(&self.dir, "command.lock")?;
         let mut stream = self.monitor("commands").map_err(text)?;
         let before = request(&mut stream, "query-status").map_err(text)?;
@@ -395,6 +408,7 @@ fn launch(args: &[&str]) -> Launch {
         disc_prompt: false,
         blocker: None,
         boot_devices: false,
+        hotplug_usb: false,
     }
 }
 
@@ -403,22 +417,32 @@ fn hotplug_usb_unblock_restores_suspend_only_when_no_boot_devices_or_other_block
     let dir = tempfile::tempdir().unwrap();
     let base = launch(&["qemu-system-x86_64"]);
     write(dir.path(), LAUNCH, &base).unwrap();
-    block(dir.path(), DEVICES_BLOCKER);
-    assert_eq!(read::<Launch>(dir.path(), LAUNCH).unwrap().unwrap().blocker.as_deref(), Some(DEVICES_BLOCKER));
-    unblock_hotplug_usb(dir.path());
-    assert_eq!(read::<Launch>(dir.path(), LAUNCH).unwrap().unwrap().blocker, None);
+    set_hotplug_usb(dir.path(), true);
+    let after_attach = read::<Launch>(dir.path(), LAUNCH).unwrap().unwrap();
+    assert!(after_attach.hotplug_usb && after_attach.blocker.is_none());
+    set_hotplug_usb(dir.path(), false);
+    let after_detach = read::<Launch>(dir.path(), LAUNCH).unwrap().unwrap();
+    assert!(!after_detach.hotplug_usb && after_detach.blocker.is_none());
+
+    // A media-change blocker recorded while USB is attached stays intact after USB detaches.
+    set_hotplug_usb(dir.path(), true);
+    block(dir.path(), "its floppy image was changed while it ran");
+    set_hotplug_usb(dir.path(), false);
+    let after_floppy = read::<Launch>(dir.path(), LAUNCH).unwrap().unwrap();
+    assert!(!after_floppy.hotplug_usb);
+    assert_eq!(after_floppy.blocker.as_deref(), Some("its floppy image was changed while it ran"));
 
     // Boot-time devices keep suspend blocked even after detaching hot-plugged USB.
     let with_boot = Launch { boot_devices: true, blocker: Some(DEVICES_BLOCKER.into()), ..base.clone() };
     write(dir.path(), LAUNCH, &with_boot).unwrap();
-    unblock_hotplug_usb(dir.path());
+    set_hotplug_usb(dir.path(), false);
     assert_eq!(read::<Launch>(dir.path(), LAUNCH).unwrap().unwrap().blocker.as_deref(), Some(DEVICES_BLOCKER));
 
     // Independent blockers (such as encryption) stay untouched.
     let encrypted = Launch { blocker: Some("its disk is encrypted".into()), ..base };
     write(dir.path(), LAUNCH, &encrypted).unwrap();
-    block(dir.path(), DEVICES_BLOCKER);
-    unblock_hotplug_usb(dir.path());
+    set_hotplug_usb(dir.path(), true);
+    set_hotplug_usb(dir.path(), false);
     assert_eq!(read::<Launch>(dir.path(), LAUNCH).unwrap().unwrap().blocker.as_deref(), Some("its disk is encrypted"));
 }
 
@@ -530,6 +554,18 @@ fn the_state_files_are_never_followed_through_a_link() {
     assert!(!saved(dir.path()));
     assert!(discard(dir.path()).is_err());
     assert_eq!(fs::read(&target).unwrap(), b"kept");
+}
+
+#[test]
+fn a_resumed_guest_keeps_the_agent_channel_its_label_had_when_it_was_suspended() {
+    for guest in ["Debian", "Windows XP"] {
+        let config = Definition { guest: guest.into(), ..Default::default() };
+        assert!(launch(&super::AGENT).agent_kept(&config).agent_channel(), "{guest}");
+        assert!(!launch(&["-S"]).agent_kept(&config).agent_channel(), "{guest}");
+        // A choice made for the machine is a setting like any other.
+        let chosen = Definition { guest_agent: Some(false), ..config };
+        assert!(!launch(&super::AGENT).agent_kept(&chosen).agent_channel(), "{guest}");
+    }
 }
 
 #[test]

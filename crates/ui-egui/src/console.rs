@@ -19,20 +19,32 @@ enum UsbAction {
 
 struct UsbWorkerResult {
     info: Option<String>,
-    attached: Vec<boxcraft_engine::AttachedUsb>,
+    attached: Result<Vec<boxcraft_engine::AttachedUsb>, String>,
     host: Vec<boxcraft_engine::Device>,
 }
 
 struct UsbPanel {
     attached: Vec<boxcraft_engine::AttachedUsb>,
+    attached_error: Option<String>,
     host: Vec<boxcraft_engine::Device>,
     pending: Option<UsbAction>,
     in_flight: Option<mpsc::Receiver<UsbWorkerResult>>,
 }
 
+fn usb_device_caption(label: &str, device_id: &str) -> String {
+    let trimmed = label.trim();
+    if trimmed.is_empty() || trimmed == device_id { device_id.to_owned() } else { format!("{trimmed} ({device_id})") }
+}
+
 impl UsbPanel {
     fn refreshing() -> Self {
-        Self { attached: Vec::new(), host: Vec::new(), pending: Some(UsbAction::Refresh), in_flight: None }
+        Self {
+            attached: Vec::new(),
+            attached_error: None,
+            host: Vec::new(),
+            pending: Some(UsbAction::Refresh),
+            in_flight: None,
+        }
     }
 
     /// Render the inline host USB attach/detach panel; returns `true` when the user closes it.
@@ -51,11 +63,14 @@ impl UsbPanel {
                 caption(ui, "Updating USB devices…");
             }
         });
+        if let Some(error) = &self.attached_error {
+            caption(ui, &format!("Attached USB list could not be refreshed: {error}"));
+        }
         if !self.attached.is_empty() {
             ui.horizontal_wrapped(|ui| {
                 caption(ui, "Attached:");
                 for dev in &self.attached {
-                    let name = if dev.label.trim().is_empty() { dev.device_id.as_str() } else { dev.label.trim() };
+                    let name = usb_device_caption(&dev.label, &dev.device_id);
                     if Button::new(format!("Detach {name}"))
                         .variant(Variant::SECONDARY)
                         .enabled(!busy)
@@ -74,7 +89,7 @@ impl UsbPanel {
         } else if !available.is_empty() {
             ui.horizontal_wrapped(|ui| {
                 for dev in available {
-                    let name = if dev.label.trim().is_empty() { dev.id.as_str() } else { dev.label.trim() };
+                    let name = usb_device_caption(&dev.label, &dev.id);
                     if let Some(reason) = &dev.blocked {
                         caption(ui, &format!("{name}: {reason}"));
                     } else if Button::new(format!("Attach {name}"))
@@ -578,10 +593,22 @@ impl Running {
         if let Some(rx) = &panel.in_flight {
             match rx.try_recv() {
                 Ok(result) => {
+                    let had_info = result.info.is_some();
                     if let Some(msg) = result.info {
                         self.info = msg;
                     }
-                    panel.attached = result.attached;
+                    match result.attached {
+                        Ok(attached) => {
+                            panel.attached = attached;
+                            panel.attached_error = None;
+                        }
+                        Err(err) => {
+                            if !had_info {
+                                self.info = format!("Could not refresh attached USB devices: {err}");
+                            }
+                            panel.attached_error = Some(err);
+                        }
+                    }
                     panel.host = result.host;
                     panel.in_flight = None;
                 }
@@ -614,11 +641,13 @@ impl Running {
                             Err(error) => error,
                         }),
                     };
-                    let attached = manager.attached_usb(id).unwrap_or_default();
+                    let attached = manager.attached_usb(id);
                     let host = boxcraft_engine::devices().into_iter().filter(|d| !d.gpu).collect();
                     UsbWorkerResult { info, attached, host }
                 }
-                Err(err) => UsbWorkerResult { info: Some(err.to_string()), attached: Vec::new(), host: Vec::new() },
+                Err(err) => {
+                    UsbWorkerResult { info: Some(err.to_string()), attached: Err(err.to_string()), host: Vec::new() }
+                }
             };
             let _ = tx.send(result);
             wake.request_repaint();
@@ -4350,6 +4379,7 @@ fn console_usb_panel_queues_attach_detach_and_refresh_actions() {
             port: Some("1.2".into()),
             label: "Security Key".into(),
         }],
+        attached_error: None,
         host: vec![
             boxcraft_engine::Device {
                 id: "1:4:1050:0407".into(),
@@ -4405,18 +4435,18 @@ fn console_usb_panel_queues_attach_detach_and_refresh_actions() {
     fixture.room(egui::vec2(960., 400.)).settle();
     assert!(fixture.texts().iter().any(|r| r.text.contains("protected")));
 
-    let detach = fixture.by_label("Detach Security Key").expect("detach button");
+    let detach = fixture.by_label("Detach Security Key (1:4:1050:0407)").expect("detach button");
     fixture.click(&detach);
     fixture.settle();
     assert_eq!(panel.borrow().pending, Some(UsbAction::Detach("usb-1050-0407".into())));
 
     // While a USB action is pending, operation buttons stay disabled so clicks cannot overwrite it.
-    let attach_busy = fixture.by_label("Attach Serial Dongle").expect("attach button while busy");
+    let attach_busy = fixture.by_label("Attach Serial Dongle (1:5:1234:5678)").expect("attach button while busy");
     assert!(fixture.tree().is_disabled_key(attach_busy.node));
     panel.borrow_mut().pending = None;
     fixture.settle();
 
-    let attach = fixture.by_label("Attach Serial Dongle").expect("attach button");
+    let attach = fixture.by_label("Attach Serial Dongle (1:5:1234:5678)").expect("attach button");
     assert!(!fixture.tree().is_disabled_key(attach.node));
     fixture.click(&attach);
     fixture.settle();

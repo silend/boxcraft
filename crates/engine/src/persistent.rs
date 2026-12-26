@@ -303,11 +303,8 @@ mod qemu {
                 return Err("This guest session ended before the USB attach request ran.".into());
             }
             let inventory = crate::devices();
-            let device = crate::match_host_usb(query, &inventory)?;
             let held = self.held_usb_by_others(id);
-            if let Some((_, owner)) = held.iter().find(|(dev_id, _)| dev_id == &device.id) {
-                return Err(format!("USB device {} is already in use by {owner}.", device.id));
-            }
+            let device = crate::match_host_usb_excluding(query, &inventory, &held)?;
             let saved_id = machine.config.usb_devices.iter().find_map(|rule| {
                 let ids_match = device.vendor.as_deref().is_some_and(|v| v.eq_ignore_ascii_case(&rule.vendor))
                     && device.product.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&rule.product));
