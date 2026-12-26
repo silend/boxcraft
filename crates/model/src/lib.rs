@@ -149,6 +149,7 @@ choices!(HostSleep, KeepRunning, KeepRunning => "Keep running" | "keep-running" 
 choices!(BootMenu, Default, Default => "Default", Show => "Show", Hide => "Hide");
 choices!(BootOrder, Default, Default => "Default", Optical => "Optical first");
 choices!(Serial, Off, Off => "Off", Log => "Log file", Socket => "Socket");
+choices!(SoundModel, Default, Default => "Default", Ac97 => "AC97");
 // Capable: a Secure Boot firmware build with no keys enrolled, which checks no signatures.
 // Enforcing: the same with the keys the host's variables template has enrolled.
 choices!(SecureBoot, Off, Off => "Off", Capable => "Supported, not enforcing", Enforcing => "Enforcing");
@@ -553,6 +554,8 @@ pub struct Definition {
     /// A sound card on a QEMU disk boot (Linux and macOS). Playback-only unless `microphone` is also true.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sound: bool,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub sound_model: SoundModel,
     /// Opt-in host microphone input on a QEMU disk boot (Linux and macOS). Requires `sound`. Off by default.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub microphone: bool,
@@ -750,6 +753,7 @@ impl Default for Definition {
             cpu_affinity: Vec::new(),
             serial: Serial::default(),
             sound: false,
+            sound_model: SoundModel::default(),
             microphone: false,
             balloon: false,
             overcommit: false,
@@ -779,6 +783,11 @@ impl Default for Definition {
 }
 
 impl Definition {
+    /// Whether the next disk start requests AC97 rather than the engine default.
+    pub fn wants_ac97(&self) -> bool {
+        self.sound && self.sound_model == SoundModel::Ac97
+    }
+
     /// A QEMU guest on the legacy PC (`pc` / i440FX): every 32-bit guest, an x86-64 guest explicitly
     /// set to i440FX, or an x86-64 guest on Automatic with the IDE disk controller.
     pub fn legacy_pc(&self) -> bool {
@@ -1086,6 +1095,8 @@ pub struct SnapshotHardware {
     pub processor: Processor,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sound: bool,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub sound_model: SoundModel,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub balloon: bool,
     #[serde(default, skip_serializing_if = "no_delay")]
@@ -1154,6 +1165,7 @@ impl SnapshotHardware {
             serial: config.serial,
             processor: config.processor.clone(),
             sound: config.sound,
+            sound_model: config.sound_model,
             balloon: config.balloon,
             network_delay_ms: config.network_delay_ms,
             clock: config.clock,
@@ -1185,6 +1197,7 @@ impl SnapshotHardware {
         config.serial = self.serial;
         config.processor = self.processor.clone();
         config.sound = self.sound;
+        config.sound_model = self.sound_model;
         if !self.sound {
             config.microphone = false;
         }
@@ -1845,6 +1858,28 @@ mod tests {
         assert!(saved.contains("\"sound\":true"), "{saved}");
         assert_eq!(serde_json::from_str::<Definition>(&saved).unwrap(), config);
         assert!(serde_json::from_str::<Definition>(&untouched.replacen('{', "{\"sound\":\"ac97\",", 1)).is_err());
+    }
+
+    #[test]
+    fn ac97_is_opt_in_and_restored_from_snapshot_hardware() {
+        let mut config = Definition { sound_model: SoundModel::Ac97, ..Default::default() };
+        assert!(!config.wants_ac97());
+        config.sound = true;
+        let value = serde_json::to_value(&config).unwrap();
+        assert_eq!(value["sound"], true);
+        assert_eq!(value["sound_model"], "ac97");
+        assert_eq!(serde_json::from_value::<Definition>(value).unwrap(), config);
+        let saved = serde_json::to_value(SnapshotHardware::from_definition(&config)).unwrap();
+        assert_eq!(saved["sound_model"], "ac97");
+        let hardware: SnapshotHardware = serde_json::from_value(saved.clone()).unwrap();
+        let mut restored = Definition::default();
+        hardware.apply_to(&mut restored);
+        assert!(restored.wants_ac97());
+        let mut old = saved;
+        old.as_object_mut().unwrap().remove("sound_model");
+        let hardware: SnapshotHardware = serde_json::from_value(old).unwrap();
+        hardware.apply_to(&mut restored);
+        assert!(restored.sound && !restored.wants_ac97());
     }
 
     #[test]

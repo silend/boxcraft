@@ -2,8 +2,8 @@ use super::{action, caption, heading};
 use boxcraft_engine::{
     Architecture, BootMenu, BootOrder, Clipboard, Clock, CpuModel, CpuPriority, DataDisk, Definition, DiskController,
     DisplayAdapter, Firmware, GuestReset, HostSleep, Machine, MachineId, MachineType, Network, NetworkCard, Place,
-    Processor, SecureBoot, Serial, Setting, SetupPlan, Status, agent_by_default, describe, format_cpu_affinity,
-    live_compatibility, parse_cpu_affinity,
+    Processor, Runner, SecureBoot, Serial, Setting, SetupPlan, SoundModel, Status, agent_by_default,
+    describe_for_with_cpu_report, format_cpu_affinity, live_compatibility, parse_cpu_affinity,
 };
 use craft_behavior::{IconId, Selection, keyed};
 use craft_theme::Variant;
@@ -355,6 +355,7 @@ pub struct Editor {
     cpu_affinity: String,
     serial: Serial,
     sound: bool,
+    sound_model: SoundModel,
     microphone: bool,
     balloon: bool,
     overcommit: bool,
@@ -503,6 +504,7 @@ impl Editor {
             cpu_affinity: format_cpu_affinity(&config.cpu_affinity),
             serial: config.serial,
             sound: config.sound,
+            sound_model: config.sound_model,
             microphone: config.microphone,
             balloon: config.balloon,
             overcommit: config.overcommit,
@@ -560,7 +562,10 @@ impl Editor {
         forwarding: Result<(), String>,
     ) {
         self.links = Links {
-            rows: describe(machine).into_iter().filter(|row| Linked::of(row.place).is_some()).collect(),
+            rows: describe_for_with_cpu_report(machine, Runner::of(&machine.config), self.cpu_report.as_ref())
+                .into_iter()
+                .filter(|row| Linked::of(row.place).is_some())
+                .collect(),
             encrypted,
             open,
             no_forwarding: forwarding.err(),
@@ -604,6 +609,7 @@ impl Editor {
         };
         self.serial = config.serial;
         self.sound = config.sound;
+        self.sound_model = config.sound_model;
         self.microphone = config.microphone;
         self.balloon = config.balloon;
         self.network_delay = config.network_delay_ms.to_string();
@@ -788,6 +794,7 @@ impl Editor {
             cpu_affinity: parse_cpu_affinity(&self.cpu_affinity).map_err(|why| Refused::at(Field::CpuAffinity, why))?,
             serial: self.serial,
             sound: self.sound,
+            sound_model: self.sound_model,
             microphone: self.microphone,
             balloon: self.balloon,
             overcommit: self.overcommit,
@@ -2532,6 +2539,10 @@ impl Editor {
                 if !self.sound {
                     self.microphone = false;
                 }
+                let arm = self.architecture.resolved() == Architecture::Aarch64;
+                choices_where(ui, "Sound model", &mut self.sound_model, SoundModel::ALL, SoundModel::label, |choice| {
+                    (arm && choice == SoundModel::Ac97).then_some("AC97 needs an x86 or x86-64 guest.")
+                });
                 caption(ui, note);
                 ui.add_space(crate::gaps(ui).section);
                 Checkbox::new(Bind::bound(&mut self.microphone))
@@ -2557,6 +2568,11 @@ impl Editor {
                 }
             }
         }
+        if !qemu_sound && self.sound_model == SoundModel::Ac97 {
+            choices_where(ui, "Sound model", &mut self.sound_model, SoundModel::ALL, SoundModel::label, |choice| {
+                (choice == SoundModel::Ac97).then_some("AC97 needs an x86 or x86-64 QEMU disk guest.")
+            });
+        }
     }
 }
 
@@ -2570,9 +2586,9 @@ enum SoundView {
 fn sound_view(macos: bool, apple_host: bool, qemu_sound: bool, macos_guest: bool, fixed_disk: bool) -> SoundView {
     if qemu_sound {
         SoundView::Editable(if macos {
-            "Off by default. Adds an Intel HD Audio card for playback through CoreAudio at the next disk boot. Microphone input stays off unless enabled below. Adjust or mute it with this Mac's volume controls. Guided installs and live ISO sessions have no sound."
+            "Off by default. Plays sound through CoreAudio at the next disk boot. Default gives the guest Intel HD Audio. Microphone input stays off unless enabled below. Adjust or mute it with this Mac's volume controls. Guided installs and live ISO sessions have no sound."
         } else {
-            "Off by default. Adds an Intel HD Audio card for playback through PulseAudio or PipeWire at the next disk boot. Microphone input stays off unless enabled below. Adjust or mute it in the host's volume mixer. Guided installs and live ISO sessions have no sound."
+            "Off by default. Plays sound through PulseAudio or PipeWire at the next disk boot. Default gives the guest Intel HD Audio. Microphone input stays off unless enabled below. Adjust or mute it in the host's volume mixer. Guided installs and live ISO sessions have no sound."
         })
     } else if apple_host && macos_guest {
         SoundView::ReadOnly(
@@ -3299,8 +3315,8 @@ mod tests {
 
     #[test]
     fn every_setting_has_one_category_and_the_way_there_names_it() {
-        use super::{Category, Linked, MachineId, describe};
-        use boxcraft_engine::Manager;
+        use super::{Category, Linked, MachineId};
+        use boxcraft_engine::{Manager, describe};
 
         let dir = tempfile::tempdir().unwrap();
         let mut manager = Manager::open(Some(dir.path().join("lab.json"))).unwrap();
@@ -3356,6 +3372,7 @@ mod tests {
         let initial = Definition {
             name: "Workstation".into(),
             guest: "Ubuntu".into(),
+            architecture: super::Architecture::X86_64,
             cpus: 4,
             memory_mib: 8192,
             network: Network::HostOnly,
@@ -3370,6 +3387,7 @@ mod tests {
         let restored = Definition {
             name: "Workstation".into(),
             guest: "Debian".into(),
+            architecture: super::Architecture::X86_64,
             cpus: 2,
             memory_mib: 2048,
             network: Network::Internal,

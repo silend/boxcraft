@@ -112,7 +112,7 @@ fn prepare_with_available(
     headless: bool,
     available_mib: Option<u64>,
 ) -> Result<Command, String> {
-    prepare_with_available_and_report(config, iso, qemu, headless, available_mib, crate::cpu::probe)
+    prepare_with_available_and_report(config, iso, qemu, headless, available_mib, || crate::cpu::probe_tcg(qemu))
 }
 
 fn prepare_with_available_and_report<R: std::borrow::Borrow<crate::cpu::HostCpuReport>>(

@@ -24,7 +24,7 @@ pub use console::{
     Console, Control, DirtyRect, DisplayMetrics, Frame, FramePatch, Notice, Paste, SurfaceUpdate, clipboard_text_limit,
     clipboard_text_too_large,
 };
-pub use cpu::{CpuDefinition, HostCpuReport, probe as cpu_models};
+pub use cpu::{CpuDefinition, HostCpuReport, cached_probe as cached_cpu_models, probe as cpu_models};
 pub use devices::{
     Device, Gpu, GpuReadiness, GroupMember, HostSetup, NOT_CHECKED_ON_HARDWARE, Passthrough, PciFunction, SetupStep,
     devices, gpu_readiness, pci_devices,

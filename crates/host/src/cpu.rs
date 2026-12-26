@@ -71,42 +71,78 @@ pub struct HostCpuReport {
     pub note: Option<String>,
 }
 
-/// Cached per-process CPU model probe. Successful probes are cached; failed or timed-out probes
-/// can be retried on a later call.
+struct CachedProbe {
+    report: HostCpuReport,
+    complete: bool,
+}
+
+static CACHE: Mutex<Option<CachedProbe>> = Mutex::new(None);
+
+/// Return the last complete cached CPU probe without spawning QEMU.
+pub fn cached_probe() -> Option<HostCpuReport> {
+    CACHE.lock().ok().and_then(|guard| guard.as_ref().filter(|entry| entry.complete).map(|entry| entry.report.clone()))
+}
+
+/// Cached per-process CPU model probe. Complete probes are cached; failed, timed-out, or
+/// incomplete native host-expansion probes can be retried on a later call.
 pub fn probe() -> HostCpuReport {
-    static CACHE: Mutex<Option<HostCpuReport>> = Mutex::new(None);
-    if let Ok(guard) = CACHE.lock()
-        && let Some(report) = guard.as_ref()
+    if let Some(report) = cached_probe() {
+        return report;
+    }
+    let (report, complete) = probe_uncached();
+    if let Ok(mut guard) = CACHE.lock() {
+        *guard = Some(CachedProbe { report: report.clone(), complete });
+    }
+    report
+}
+
+/// Probe a specific QEMU binary under software emulation (`tcg`), caching successful reports per path.
+#[cfg(qemu_host)]
+pub(crate) fn probe_tcg(qemu: &std::path::Path) -> HostCpuReport {
+    use std::collections::HashMap;
+    static TCG_CACHE: Mutex<Option<HashMap<std::path::PathBuf, HostCpuReport>>> = Mutex::new(None);
+    if let Ok(guard) = TCG_CACHE.lock()
+        && let Some(report) = guard.as_ref().and_then(|map| map.get(qemu))
     {
         return report.clone();
     }
-    let report = probe_uncached();
+    let report = probe_qemu_with_timeout(qemu, "tcg", false, std::time::Duration::from_secs(5));
     if report.supported
-        && let Ok(mut guard) = CACHE.lock()
+        && let Ok(mut guard) = TCG_CACHE.lock()
     {
-        *guard = Some(report.clone());
+        guard.get_or_insert_with(HashMap::new).insert(qemu.to_path_buf(), report.clone());
     }
     report
 }
 
 #[cfg(not(qemu_host))]
-fn probe_uncached() -> HostCpuReport {
-    HostCpuReport {
-        supported: false,
-        note: Some("QEMU x86-64 CPU model discovery is only available on QEMU-capable hosts.".into()),
-        ..Default::default()
-    }
+pub(crate) fn probe_tcg(_qemu: &std::path::Path) -> HostCpuReport {
+    probe_uncached().0
+}
+
+#[cfg(not(qemu_host))]
+fn probe_uncached() -> (HostCpuReport, bool) {
+    (
+        HostCpuReport {
+            supported: false,
+            note: Some("QEMU x86-64 CPU model discovery is only available on QEMU-capable hosts.".into()),
+            ..Default::default()
+        },
+        false,
+    )
 }
 
 #[cfg(qemu_host)]
-fn probe_uncached() -> HostCpuReport {
+fn probe_uncached() -> (HostCpuReport, bool) {
     let (qemu, accel, native_x86_64) = match probe_target() {
         Ok(target) => target,
         Err(note) => {
-            return HostCpuReport { supported: false, note: Some(note), ..Default::default() };
+            return (HostCpuReport { supported: false, note: Some(note), ..Default::default() }, false);
         }
     };
-    probe_qemu_with_timeout(&qemu, accel, native_x86_64, std::time::Duration::from_secs(5))
+    let report = probe_qemu_with_timeout(&qemu, accel, native_x86_64, std::time::Duration::from_secs(5));
+    let complete = report.supported && (!native_x86_64 || report.mitigations_probed);
+    (report, complete)
 }
 
 #[cfg(qemu_host)]
@@ -128,7 +164,7 @@ fn probe_target() -> Result<(std::path::PathBuf, &'static str, bool), String> {
         let qemu = boxcraft_model::tools::find(boxcraft_model::tools::Tool::QemuX86_64)
             .map(|found| found.path)
             .ok_or_else(|| "qemu-system-x86_64 is not installed on this computer.".to_owned())?;
-        let kvm = matches!(crate::Host::probe().status, crate::Status::Available { .. });
+        let kvm = matches!(crate::platform::probe().1, crate::Status::Available { .. });
         let accel = if kvm { "kvm" } else { "tcg" };
         Ok((qemu, accel, kvm && cfg!(target_arch = "x86_64")))
     }
