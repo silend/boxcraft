@@ -2165,7 +2165,7 @@ impl Editor {
                         .id_salt("Named CPU model")
                         .placeholder("e.g. Skylake-Client-v4")
                         .sizing(Sizing::Fill);
-                    take_focus(picker, &mut self.problem, Field::CpuModel).show(ui);
+                    take_focus(ui, picker, &mut self.problem, Field::CpuModel).show(ui);
                 });
             });
             if self.named_cpu_model != before_name {
