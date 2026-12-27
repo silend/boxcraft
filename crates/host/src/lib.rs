@@ -26,8 +26,9 @@ pub use console::{
 };
 pub use cpu::{CpuDefinition, HostCpuReport, cached_probe as cached_cpu_models, probe as cpu_models};
 pub use devices::{
-    Device, Gpu, GpuReadiness, GroupMember, HostSetup, NOT_CHECKED_ON_HARDWARE, Passthrough, PciFunction, SetupStep,
-    devices, gpu_readiness, pci_devices,
+    AttachedUsb, Device, Gpu, GpuReadiness, GroupMember, HostSetup, NOT_CHECKED_ON_HARDWARE, Passthrough, PciFunction,
+    SetupStep, devices, gpu_readiness, match_host_usb, match_host_usb_excluding, parse_usb_device_id, pci_devices,
+    resolve_saved_usb,
 };
 #[cfg(any(test, qemu_host))]
 pub use emulation::arm_display;

@@ -225,6 +225,7 @@ fn qemu_reads<'a>(
                 return Here::Used;
             }
         }
+        "config.usb_devices" if !linux => return Here::Unused,
         "config.sound_model" => {
             if !c.sound {
                 return Here::Unused;
@@ -411,7 +412,7 @@ fn describe_for_impl(
         about,
         place,
         linux_only,
-        here: reads(machine, runner, key, linux_only, &get_cpu),
+        here: reads(machine, runner, key, linux_only, get_cpu),
     };
     let emulated_x86 =
         runner == Runner::Qemu && crate::emulates(c) && c.architecture.resolved() == crate::Architecture::X86_64;
@@ -514,6 +515,18 @@ fn describe_for_impl(
             "A share of this computer's GPU for a Windows 10 or 11 guest, through Hyper-V GPU partitioning. Windows hosts only.",
             Devices,
             false,
+        ),
+        row(
+            "config.usb_devices",
+            "USB devices",
+            if c.usb_devices.is_empty() {
+                "None".into()
+            } else {
+                c.usb_devices.iter().map(boxcraft_model::UsbDevice::display_name).collect::<Vec<_>>().join(", ")
+            },
+            "Host USB devices attached when this QEMU disk guest starts on Linux x86-64. Missing, blocked or already-held devices warn without stopping the start. Live attach and detach also work while the guest runs.",
+            Devices,
+            true,
         ),
         row(
             "config.autostart",
@@ -1010,6 +1023,7 @@ mod tests {
             "overcommit": true, "network_delay_ms": 20, "remote_display": {"port": 5901, "address": "0.0.0.0"},
             "notes": "n", "group": "g", "favorite": true, "autostart": true, "clock": "local",
             "keep_running_on_close": true, "host_sleep": "pause", "idle_pause_minutes": 15, "network_card": "pcnet", "guest_agent": false, "network": "nat",
+            "usb_devices": [{"vendor": "1050", "product": "0407", "label": "Key"}],
         }));
         let one_min = machine(json!({"idle_pause_minutes": 1}));
         let one_row = describe(&one_min).into_iter().find(|r| r.key == "config.idle_pause_minutes").unwrap();
@@ -1101,10 +1115,14 @@ mod tests {
         // Named/HostModel and enabled mitigations match the launch requirement when the CPU probe fails.
         let named_vm =
             machine(json!({"architecture": "x86_64", "processor": {"model": "Nehalem", "mitigations": true}}));
+        let emulated_x86_64 = crate::emulates(&named_vm.config);
         let failed = crate::HostCpuReport::default();
         let failed_rows = describe_for_with_cpu_report(&named_vm, Runner::Linux, Some(&failed));
         assert_eq!(failed_rows.iter().find(|r| r.key == "config.processor.model").unwrap().here, Here::Refused);
-        assert_eq!(failed_rows.iter().find(|r| r.key == "config.processor.mitigations").unwrap().here, Here::Refused);
+        assert_eq!(
+            failed_rows.iter().find(|r| r.key == "config.processor.mitigations").unwrap().here,
+            if emulated_x86_64 { Here::Unused } else { Here::Refused }
+        );
         let ready = crate::HostCpuReport {
             supported: true,
             mitigations_probed: true,
@@ -1121,7 +1139,10 @@ mod tests {
         };
         let ready_rows = describe_for_with_cpu_report(&named_vm, Runner::Linux, Some(&ready));
         assert_eq!(ready_rows.iter().find(|r| r.key == "config.processor.model").unwrap().here, Here::Used);
-        assert_eq!(ready_rows.iter().find(|r| r.key == "config.processor.mitigations").unwrap().here, Here::Used);
+        assert_eq!(
+            ready_rows.iter().find(|r| r.key == "config.processor.mitigations").unwrap().here,
+            if emulated_x86_64 { Here::Unused } else { Here::Used }
+        );
         // Another engine reads none of QEMU's settings, and the board's devices are not claimed for it.
         let mac_guest = machine(json!({"guest": "macOS 27", "sound": true}));
         assert_eq!(
