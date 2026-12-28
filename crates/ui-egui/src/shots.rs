@@ -588,8 +588,17 @@ fn a_machines_actions_are_one_row_under_its_name_and_wrap_in_a_narrow_window() {
             .filter_map(|key| Some((tree.name_of(key)?, fixture.target(key)?.rect)))
             .filter(|(_, rect)| rect.left() > list.right())
             .collect();
-        // A section may carry its own button, as Shared folders does. No machine action is down there.
-        let in_section = |name: &str| ["Add a folder…", "Change shared folders…"].contains(&name);
+        // Shared folders has its own button. Guest tools has disclosures, each below its heading.
+        let guides = ["Installation instructions", "Checkpoints and recovery"];
+        if let Some(guest_tools) = bounds("Label", "Guest tools").pop() {
+            for guide in guides {
+                let toggle = fixture.by_label(guide).expect(guide);
+                assert_eq!(tree.expanded_of(toggle.node), Some(false));
+                assert!(toggle.rect.top() > guest_tools.bottom(), "{width}: {guide}");
+            }
+        }
+        let in_section =
+            |name: &str| ["Add a folder…", "Change shared folders…"].contains(&name) || guides.contains(&name);
         let under: Vec<_> = page
             .iter()
             .filter(|(name, rect)| rect.top() > general.top() && !in_section(name))
