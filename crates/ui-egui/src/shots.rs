@@ -590,7 +590,9 @@ fn a_machines_actions_are_one_row_under_its_name_and_wrap_in_a_narrow_window() {
             .collect();
         // Shared folders has its own button. Guest tools has disclosures, each below its heading.
         let guides = ["Installation instructions", "Checkpoints and recovery"];
-        if let Some(guest_tools) = bounds("Label", "Guest tools").pop() {
+        // This machine has no disk, so only these hosts offer Guest tools.
+        if crate::PERSISTENT_HOST || crate::HYPERV_MANAGED_HOST {
+            let guest_tools = bounds("Label", "Guest tools").pop().expect("Guest tools section");
             for guide in guides {
                 let toggle = fixture.by_label(guide).expect(guide);
                 assert_eq!(tree.expanded_of(toggle.node), Some(false));
